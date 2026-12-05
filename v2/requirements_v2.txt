@@ -1,0 +1,12 @@
+# Classifier training for v2 = the same library versions as the v1 laptop environment
+# (read from C:\CP2\.venv\Lib\site-packages on 5 Dec 2026; Python 3.12.1 there).
+#
+# PyTorch with CUDA 12.6, as on the laptop (install these two first, from the PyTorch index):
+#   pip install torch==2.12.1 torchvision==0.27.1 --index-url https://download.pytorch.org/whl/cu126
+# Then the rest from PyPI:
+#   pip install -r v2/requirements_v2.txt
+# If the HPC GPU driver needs another CUDA build, keep the same torch/torchvision version numbers,
+# change only the cuXXX index, and note it in the report (the smoke records the versions it ran with).
+torch_geometric==2.8.0.post1
+numpy==2.5.2
+pillow==12.3.0

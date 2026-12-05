@@ -1,0 +1,105 @@
+# v2 — additional training runs (CP2)
+
+v2 retrains the frozen v1 model (A0–A3) under the protocol agreed for CP2: early stopping on
+validation loss and up to 100 epochs. A pilot on A3 decides the learning-rate schedule first.
+The v1 files in the project root are imported unchanged; v1 results stay the CP2 main results.
+Decision record: `claude/CP2_v2_decisions_evidence_pack_2026-12-04.md` (section 2) and
+`claude/CP2_lr_schedule_literature_review_2026-12-04.md` in the CP2 Claude project.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `train_v2.py` | Training with the v2 rules. `--mode smoke` (default) checks everything on 4 training images; `--mode train` runs one variant. |
+| `compare_v2.py` | Paired bootstrap of two runs on their saved validation predictions; `--pilot` applies the schedule decision rule. |
+| `requirements_v2.txt` | Library versions (same as the laptop v1 environment) and install commands. |
+
+## What changes from v1
+
+| | v1 (`train_v1.py`) | v2 (`train_v2.py`) |
+|---|---|---|
+| Maximum epochs | 30 | 100 |
+| Early stopping | validation QWK, patience 7, min_delta 1e-4 | validation weighted loss, patience 10, min_delta 0 |
+| Kept checkpoint | highest validation QWK (macro-F1 tie-break) | unchanged |
+| LR schedule | cosine, T_max 30 | `--scheduler cosine` (T_max 100) or `--scheduler plateau` (ReduceLROnPlateau on validation loss, factor 0.5, patience 4, min LR 1e-7) |
+| Validation file per epoch | ids, labels, predictions | + logits and softmax probabilities |
+| Output folder | `environment/data_audit/training_v1/` | `environment/data_audit/training_v2/` |
+
+Unchanged: split, preprocessing, augmentation, model, AdamW (1e-5 backbone, 1e-4 new layers,
+weight decay 1e-4), batch 2 × accumulation 2, gradient clipping 1.0, float32, class weights, seed 42.
+
+## Step 1 — smoke check (laptop now, and again on the HPC)
+
+Run from the project root (`C:\CP2`) with the project venv:
+
+```
+python v2/train_v2.py --scheduler plateau
+python v2/train_v2.py --scheduler cosine
+```
+
+Each takes about a minute and must end with `V2 SMOKE CHECK: PASS`. It checks the schedule and
+early-stopping arithmetic against references, then makes two real updates per variant on the four
+accepted training images with a checkpoint round trip. It reads no validation or test images.
+Formal training refuses to start unless a smoke PASS exists for exactly the same settings,
+scheduler, code, data, library versions and device type, so run the smoke again on the HPC.
+
+## Step 2 — pilot on the HPC (two runs that differ only in the schedule)
+
+```
+python v2/train_v2.py --mode train --variant A3 --scheduler cosine
+python v2/train_v2.py --mode train --variant A3 --scheduler plateau
+```
+
+The two can run at the same time on two GPUs. To continue after a time limit or interruption:
+
+```
+python v2/train_v2.py --mode train --variant A3 --scheduler plateau --resume environment/data_audit/training_v2/<run>/last.pt
+```
+
+Laptop pace for v1 A3 was about 50 minutes per epoch; the HPC pace is known after the first epoch.
+
+## Step 3 — decision (validation only)
+
+```
+python v2/compare_v2.py --a environment/data_audit/training_v2/<cosine run> --b environment/data_audit/training_v2/<plateau run> --pilot
+```
+
+Rule fixed before the pilot: ReduceLROnPlateau is used for the remaining runs only if the 95%
+interval of QWK(plateau) − QWK(cosine) lies above 0; otherwise cosine is kept. The winning run is
+reused as the v2 A3 run. Report both runs either way.
+
+## Step 4 — remaining runs
+
+A0, A1, A2 with the chosen schedule. Synthetic images are added in a later stage
+(`--synthetic-manifest` is reserved and stops with a message until that stage).
+
+## What each run writes (`environment/data_audit/training_v2/run_*`)
+
+`training_config_v2.json` (settings and fingerprints), `training_history_v2.json` (every epoch:
+losses, QWK, macro-F1, LR, early-stopping counter), `validation_epoch_XXXX.npz`, `best_epoch_XXXX.pt`
+(kept checkpoint), `last.pt` (for resume), `training_summary_v2.json` at the end.
+
+## HPC notes
+
+- Data to upload: `processed_images_384_v1/` (3,504 PNGs, about 0.5 GB) and
+  `environment/data_audit/{split_v1, preprocessing_v1, classifier_v1}` (a few MB). `train_images/`,
+  `IDRiD/` and the v1 checkpoints are not needed for the pilot.
+- The ImageNet DenseNet121 weights are downloaded on first use. If compute nodes have no internet,
+  copy `densenet121-a639ec97.pth` from the laptop's torch cache (`%USERPROFILE%\.cache\torch\hub\checkpoints\`)
+  into the same folder under the HPC torch cache (`~/.cache/torch/hub/checkpoints/`).
+- Use the same GPU type for all v2 runs so the comparisons stay fair.
+
+## Git
+
+Commit `v2/*.py`, `v2/README.md` and `v2/requirements_v2.txt`. The v1 code that produced the CP2
+main results is tagged `v1-final` (`git checkout v1-final` returns to it). Run outputs live under
+`environment/`, which `.gitignore` already excludes.
+
+## Tested before delivery (5 Dec 2026, Claude workspace, CPU only)
+
+Smoke PASS for both schedulers; a 3-epoch run on 4 training + 4 validation images that was
+interrupted in epoch 2, resumed from `last.pt` and stopped early as expected; `compare_v2.py`
+reproduced the v1 A2 and A3 best-epoch validation QWK, macro-F1 and accuracy from their saved files,
+and its metric code matched `train_v1.metrics_from_confusion` on 2,000 random confusion matrices.
+These tests used random stand-in backbone weights (no internet in the workspace) and tiny subsets:
+they check the code paths, not accuracy. The laptop smoke in step 1 is the first real check.
