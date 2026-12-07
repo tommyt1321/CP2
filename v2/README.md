@@ -13,6 +13,9 @@ Decision record: `claude/CP2_v2_decisions_evidence_pack_2026-12-04.md` (section 
 | `train_v2.py` | Training with the v2 rules. `--mode smoke` (default) checks everything on 4 training images; `--mode train` runs one variant. |
 | `compare_v2.py` | Paired bootstrap of two runs on their saved validation predictions; `--pilot` applies the schedule decision rule. |
 | `requirements_v2.txt` | Library versions (same as the laptop v1 environment) and install commands. |
+| `time_v2.py` | Estimates the epoch time on the current machine (a few real updates; nothing saved except a small JSON). |
+| `hpc/setup_data.sbatch` | SACF CPU job: unpacks the uploaded data archive and checks every image against the manifest. |
+| `hpc/gpu_check.sbatch` | SACF GPU job: node and GPU info, the v2 smoke for both schedulers, then `time_v2.py`. |
 
 ## What changes from v1
 
@@ -79,19 +82,46 @@ A0, A1, A2 with the chosen schedule. Synthetic images are added in a later stage
 losses, QWK, macro-F1, LR, early-stopping counter), `validation_epoch_XXXX.npz`, `best_epoch_XXXX.pt`
 (kept checkpoint), `last.pt` (for resume), `training_summary_v2.json` at the end.
 
-## HPC notes
+## HPC (SACF)
 
-- Data to upload: `processed_images_384_v1/` (3,504 PNGs, about 0.5 GB) and
-  `environment/data_audit/{split_v1, preprocessing_v1, classifier_v1}` (a few MB). `train_images/`,
-  `IDRiD/` and the v1 checkpoints are not needed for the pilot.
-- The ImageNet DenseNet121 weights are downloaded on first use. If compute nodes have no internet,
-  copy `densenet121-a639ec97.pth` from the laptop's torch cache (`%USERPROFILE%\.cache\torch\hub\checkpoints\`)
-  into the same folder under the HPC torch cache (`~/.cache/torch/hub/checkpoints/`).
-- Use the same GPU type for all v2 runs so the comparisons stay fair.
+Platform facts and decisions: `claude/CP2_SACF_HPC_facts_2026-12-07.md` in the CP2 Claude project.
+Portal https://ondemand-sacf.sunway.edu.my (Open OnDemand + Slurm, cluster Lumiere); Slurm account
+`fet_student`; undergraduates may run a job for at most 24 hours. Training runs only as batch jobs
+(`sbatch`), never on the login node and never inside JupyterLab.
+
+1. Login node (Clusters -> Lumiere Shell Access), once:
+   ```bash
+   cd ~ && git clone https://github.com/tommyt1321/CP2.git && mkdir -p ~/CP2/environment/hpc_logs
+   module load miniconda
+   conda create -y -p ~/envs/cp2 -c conda-forge --override-channels python=3.12.1
+   ~/envs/cp2/bin/python -m pip install --no-cache-dir torch==2.12.1 torchvision==0.27.1 --index-url https://download.pytorch.org/whl/cu126
+   ~/envs/cp2/bin/python -m pip install --no-cache-dir torch_geometric==2.8.0.post1 numpy==2.5.2 pillow==12.3.0
+   ~/envs/cp2/bin/python -c "import torchvision; torchvision.models.densenet121(weights='IMAGENET1K_V1')"
+   ```
+   The last line stores the ImageNet DenseNet121 weights in `~/.cache/torch/hub/checkpoints/`,
+   which the compute nodes share with the login node.
+2. Laptop (Git Bash): pack the data outside the repository and upload `cp2_data_v1.tar` to the
+   home folder with Files -> Home Directory -> Upload (one upload may be up to 10 GB):
+   ```bash
+   mkdir -p /c/CP2_upload
+   tar -cf /c/CP2_upload/cp2_data_v1.tar -C /c/CP2 processed_images_384_v1 environment/data_audit/split_v1 environment/data_audit/preprocessing_v1 environment/data_audit/classifier_v1
+   ```
+   `train_images/`, `IDRiD/` and the v1 checkpoints are not needed for the pilot.
+3. Login node: `sbatch ~/CP2/v2/hpc/setup_data.sbatch` -> the log in `~/CP2/environment/hpc_logs/`
+   must end with `SETUP PASS`.
+4. Login node: `sbatch ~/CP2/v2/hpc/gpu_check.sbatch` (gpu-4c-l4-1g) and
+   `sbatch --partition=gpu-2c-l4-1g ~/CP2/v2/hpc/gpu_check.sbatch` -> both logs must show the two smoke
+   PASS lines and a `V2 TIMING` block. The cosine smoke prints a PyTorch `lr_scheduler.step()` warning
+   from its synthetic schedule test (no training happens there); the 100-epoch cosine check right after it must pass.
+5. Then: choose the partition from the timing (cheapest per epoch), and start the pilot.
+
+Watch jobs with `squeue -u $USER` or Jobs -> Active Jobs; cancel with `scancel <job id>`.
+Use the same GPU type for every classifier run so the comparisons stay fair. Download only small
+result files (JSON, npz): downloads cost credit and one download is limited to 1 GB.
 
 ## Git
 
-Commit `v2/*.py`, `v2/README.md` and `v2/requirements_v2.txt`. The v1 code that produced the CP2
+Commit `v2/*.py`, `v2/hpc/*.sbatch`, `v2/README.md` and `v2/requirements_v2.txt`. The v1 code that produced the CP2
 main results is tagged `v1-final` (`git checkout v1-final` returns to it). Run outputs live under
 `environment/`, which `.gitignore` already excludes.
 
@@ -103,3 +133,8 @@ reproduced the v1 A2 and A3 best-epoch validation QWK, macro-F1 and accuracy fro
 and its metric code matched `train_v1.metrics_from_confusion` on 2,000 random confusion matrices.
 These tests used random stand-in backbone weights (no internet in the workspace) and tiny subsets:
 they check the code paths, not accuracy. The laptop smoke in step 1 is the first real check.
+
+`time_v2.py` (7 Dec 2026, Claude workspace, CPU): ran on the 4 accepted training images; it opened
+only training images, saved only its JSON, and produced every field; `hpc/setup_data.sbatch` passed a
+complete mock archive and stopped on a missing image and on a missing archive; `hpc/gpu_check.sbatch`
+ran both smokes (PASS) and stopped cleanly when the timing step failed on purpose.
