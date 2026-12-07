@@ -16,6 +16,8 @@ Decision record: `claude/CP2_v2_decisions_evidence_pack_2026-12-04.md` (section 
 | `time_v2.py` | Estimates the epoch time on the current machine (a few real updates; nothing saved except a small JSON). |
 | `hpc/setup_data.sbatch` | SACF CPU job: unpacks the uploaded data archive and checks every image against the manifest. |
 | `hpc/gpu_check.sbatch` | SACF GPU job: node and GPU info, the v2 smoke for both schedulers, then `time_v2.py`. |
+| `hpc/train.sbatch` | SACF GPU job (gpu-4c-l4-1g, 24 h): one formal training run; an optional third argument continues a run from its `last.pt`. |
+| `status_v2.py` | Lists the v2 runs: epochs saved, last validation loss and QWK, early-stopping counter, finished or not, and the command that continues an unfinished run. |
 
 ## What changes from v1
 
@@ -113,7 +115,16 @@ Portal https://ondemand-sacf.sunway.edu.my (Open OnDemand + Slurm, cluster Lumie
    `sbatch --partition=gpu-2c-l4-1g ~/CP2/v2/hpc/gpu_check.sbatch` -> both logs must show the two smoke
    PASS lines and a `V2 TIMING` block. The cosine smoke prints a PyTorch `lr_scheduler.step()` warning
    from its synthetic schedule test (no training happens there); the 100-epoch cosine check right after it must pass.
-5. Then: choose the partition from the timing (cheapest per epoch), and start the pilot.
+5. Pilot (step 2), both runs at the same time on gpu-4c-l4-1g, the partition for every v2 classifier run:
+   ```bash
+   sbatch --job-name=a3-cosine  ~/CP2/v2/hpc/train.sbatch A3 cosine
+   sbatch --job-name=a3-plateau ~/CP2/v2/hpc/train.sbatch A3 plateau
+   ~/envs/cp2/bin/python ~/CP2/v2/status_v2.py     # progress; prints the continue command if a run is cut at 24 h
+   ```
+   Timing on gpu-4c-l4-1g (7 Dec, job 9249): 0.502 h per A3 epoch (laptop 0.763 h, r = 0.66), so 47 full
+   epochs fit in one 24-hour job; GPU utilisation about 3% (the per-image superpixel work on the CPU dominates).
+6. When both pilot runs have finished, run step 3 as a short CPU job or on the laptop (it reads only the
+   saved validation predictions); the login node is not for computation.
 
 Watch jobs with `squeue -u $USER` or Jobs -> Active Jobs; cancel with `scancel <job id>`.
 Use the same GPU type for every classifier run so the comparisons stay fair. Download only small
