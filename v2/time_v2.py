@@ -13,8 +13,8 @@ What it does:
   * times eval-mode forward passes on TRAIN images with the validation preprocessing
     (no augmentation), as a stand-in for the validation pass, so no validation image is read;
   * extrapolates: epoch = mean update time x updates per epoch + eval time per image x
-    validation images; r = this epoch / laptop epoch (median v1 laptop epoch per variant,
-    claude/CP2_v2_decisions_evidence_pack_2026-12-04.md section 4);
+    validation images; r = this epoch / laptop epoch (median epoch time of the v1 runs on the
+    RTX 3050 laptop, per variant);
   * samples GPU utilisation with nvidia-smi during the timed updates.
 The throwaway model is never saved. Output: one JSON under
 environment/data_audit/training_v2/timing/. Validation and test images read: 0.
@@ -112,7 +112,7 @@ def main():
         require(args.device != 'cuda' or torch.cuda.is_available(), 'CUDA unavailable.')
         device = torch.device('cuda' if args.device == 'cuda' or (args.device == 'auto' and torch.cuda.is_available()) else 'cpu')
         # Same settings as train_v2.main with its defaults; the schedule does not change the step cost.
-        cfg = {**t2.SETTINGS, 'batch_size': 2, 'accumulation_steps': 2, 'epochs': 100, 'patience': 10,
+        cfg = {**t2.SETTINGS, 'batch_size': 2, 'accumulation_steps': 2, 'epochs': 100, 'patience': 15,
                'backbone_lr': 1e-5, 'new_lr': 1e-4, 'weight_decay': 1e-4, 'seed': 42, 'scheduler_name': 'cosine'}
         torch.set_num_threads(min(4, torch.get_num_threads())); t1.seed_runtime(cfg['seed'])
         root = args.root.resolve()

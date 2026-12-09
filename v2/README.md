@@ -1,10 +1,10 @@
 # v2 — additional training runs (CP2)
 
-v2 retrains the frozen v1 model (A0–A3) under the protocol agreed for CP2: early stopping on
-validation loss and up to 100 epochs. A pilot on A3 decides the learning-rate schedule first.
+v2 retrains the v1 model (A0–A3) under the protocol agreed for CP2: early stopping on
+validation loss and up to 100 epochs. A pilot on A3 compared the two learning-rate schedules first;
+the schedule and its settings were fixed on 8 Dec 2026 (step 3).
 The v1 files in the project root are imported unchanged; v1 results stay the CP2 main results.
-Decision record: `claude/CP2_v2_decisions_evidence_pack_2026-12-04.md` (section 2) and
-`claude/CP2_lr_schedule_literature_review_2026-12-04.md` in the CP2 Claude project.
+On 9 Dec 2026 the boundary weight γ of A1/A3 was raised from 2 to 50 (see the table below).
 
 ## Files
 
@@ -24,13 +24,14 @@ Decision record: `claude/CP2_v2_decisions_evidence_pack_2026-12-04.md` (section 
 | | v1 (`train_v1.py`) | v2 (`train_v2.py`) |
 |---|---|---|
 | Maximum epochs | 30 | 100 |
-| Early stopping | validation QWK, patience 7, min_delta 1e-4 | validation weighted loss, patience 10, min_delta 0 |
+| Early stopping | validation QWK, patience 7, min_delta 1e-4 | validation weighted loss, patience 15, min_delta 0 |
 | Kept checkpoint | highest validation QWK (macro-F1 tie-break) | unchanged |
-| LR schedule | cosine, T_max 30 | `--scheduler cosine` (T_max 100) or `--scheduler plateau` (ReduceLROnPlateau on validation loss, factor 0.5, patience 4, min LR 1e-7) |
+| LR schedule | cosine, T_max 30 | `--scheduler cosine` (T_max 100) or `--scheduler plateau` (ReduceLROnPlateau on validation loss, factor 0.1, patience 10, min LR 1e-7) — used for all runs since 8 Dec |
 | Validation file per epoch | ids, labels, predictions | + logits and softmax probabilities |
 | Output folder | `environment/data_audit/training_v1/` | `environment/data_audit/training_v2/` |
+| Boundary weight γ of boundary-aware SLIC (A1, A3) | 2 | 50 (decided 9 Dec 2026); plain SLIC (A0, A2) stays 0 |
 
-Unchanged: split, preprocessing, augmentation, model, AdamW (1e-5 backbone, 1e-4 new layers,
+Unchanged: split, preprocessing, augmentation, model (apart from γ above), AdamW (1e-5 backbone, 1e-4 new layers,
 weight decay 1e-4), batch 2 × accumulation 2, gradient clipping 1.0, float32, class weights, seed 42.
 
 ## Step 1 — smoke check (laptop now, and again on the HPC)
@@ -43,7 +44,8 @@ python v2/train_v2.py --scheduler cosine
 ```
 
 Each takes about a minute and must end with `V2 SMOKE CHECK: PASS`. It checks the schedule and
-early-stopping arithmetic against references, then makes two real updates per variant on the four
+early-stopping arithmetic against references, checks that every superpixel map uses the v2 boundary
+weight (A1/A3 50, A0/A2 0), then makes two real updates per variant on the four
 accepted training images with a checkpoint round trip. It reads no validation or test images.
 Formal training refuses to start unless a smoke PASS exists for exactly the same settings,
 scheduler, code, data, library versions and device type, so run the smoke again on the HPC.
@@ -73,20 +75,38 @@ Rule fixed before the pilot: ReduceLROnPlateau is used for the remaining runs on
 interval of QWK(plateau) − QWK(cosine) lies above 0; otherwise cosine is kept. The winning run is
 reused as the v2 A3 run. Report both runs either way.
 
+Outcome (8 Dec 2026): no clear difference (QWK plateau − cosine +0.011, 95% CI [−0.009, +0.033]), so
+the rule kept cosine; the choice was then revised to ReduceLROnPlateau because cosine needs the
+training length in advance, which early stopping does not give. The settings were also changed:
+early-stopping patience 15 (in v1 the best validation QWK came 6–11 epochs after the validation-loss
+minimum; replaying the v1 logs, patience 15 kept every best checkpoint and patience 10 lost A0's),
+scheduler factor 0.1 and patience 10 (PyTorch defaults; the reduction then comes after the 11th
+non-improving epoch, as a cooldown before the stop) and min LR 1e-7 (a floor). The pilot runs used
+factor 0.5, patience 4 and early-stopping patience 10, so A3 is trained again with the final settings.
+
 ## Step 4 — remaining runs
 
-A0, A1, A2 with the chosen schedule. Synthetic images are added in a later stage
+A0, A1, A2 and A3 (again) with ReduceLROnPlateau. Synthetic images are added in a later stage
 (`--synthetic-manifest` is reserved and stops with a message until that stage).
+
+## Boundary weight and later evaluation
+
+Every v2 checkpoint and summary stores `boundary_weight` (A1/A3 50, A0/A2 0), and resuming refuses a
+checkpoint made with another weight. The v1 scripts (`evaluate_v1.py`, `xai_test_v1.py`, `idrid_*_v1.py`,
+the demo) build A1/A3 superpixels with γ 2: never evaluate or explain a v2 A1/A3 checkpoint with them.
+The v2 test/IDRiD script (not written yet) reads the weight from the checkpoint.
 
 ## What each run writes (`environment/data_audit/training_v2/run_*`)
 
 `training_config_v2.json` (settings and fingerprints), `training_history_v2.json` (every epoch:
-losses, QWK, macro-F1, LR, early-stopping counter), `validation_epoch_XXXX.npz`, `best_epoch_XXXX.pt`
-(kept checkpoint), `last.pt` (for resume), `training_summary_v2.json` at the end.
+losses, QWK, macro-F1, LR, early-stopping counter, peak GPU memory so far), `validation_epoch_XXXX.npz`,
+`best_epoch_XXXX.pt` (highest validation QWK: the checkpoint that is evaluated), `lowest_loss_epoch_XXXX.pt`
+(lowest validation loss, kept for later analysis), `last.pt` (for resume), and at the end
+`training_summary_v2.json` (including the run's peak GPU memory, allocated and reserved). Each checkpoint is
+about 57 MB.
 
 ## HPC (SACF)
 
-Platform facts and decisions: `claude/CP2_SACF_HPC_facts_2026-12-07.md` in the CP2 Claude project.
 Portal https://ondemand-sacf.sunway.edu.my (Open OnDemand + Slurm, cluster Lumiere); Slurm account
 `fet_student`; undergraduates may run a job for at most 24 hours. Training runs only as batch jobs
 (`sbatch`), never on the login node and never inside JupyterLab.
@@ -113,8 +133,8 @@ Portal https://ondemand-sacf.sunway.edu.my (Open OnDemand + Slurm, cluster Lumie
    must end with `SETUP PASS`.
 4. Login node: `sbatch ~/CP2/v2/hpc/gpu_check.sbatch` (gpu-4c-l4-1g) and
    `sbatch --partition=gpu-2c-l4-1g ~/CP2/v2/hpc/gpu_check.sbatch` -> both logs must show the two smoke
-   PASS lines and a `V2 TIMING` block. The cosine smoke prints a PyTorch `lr_scheduler.step()` warning
-   from its synthetic schedule test (no training happens there); the 100-epoch cosine check right after it must pass.
+   PASS lines and a `V2 TIMING` block. (Before 8 Dec the cosine smoke printed a harmless PyTorch
+   `lr_scheduler.step()` warning from its synthetic schedule test; fixed on 8 Dec.)
 5. Pilot (step 2), both runs at the same time on gpu-4c-l4-1g, the partition for every v2 classifier run:
    ```bash
    sbatch --job-name=a3-cosine  ~/CP2/v2/hpc/train.sbatch A3 cosine
@@ -125,6 +145,15 @@ Portal https://ondemand-sacf.sunway.edu.my (Open OnDemand + Slurm, cluster Lumie
    epochs fit in one 24-hour job; GPU utilisation about 3% (the per-image superpixel work on the CPU dominates).
 6. When both pilot runs have finished, run step 3 as a short CPU job or on the laptop (it reads only the
    saved validation predictions); the login node is not for computation.
+7. Exp 1 with the settings of 8 Dec: `cd ~/CP2 && git pull`, then `sbatch ~/CP2/v2/hpc/gpu_check.sbatch`
+   (new smoke: the settings and code changed, including γ 50 on 9 Dec) and, once its log shows both
+   smoke PASS lines:
+   ```bash
+   sbatch --job-name=a0-plateau ~/CP2/v2/hpc/train.sbatch A0 plateau
+   sbatch --job-name=a1-plateau ~/CP2/v2/hpc/train.sbatch A1 plateau
+   sbatch --job-name=a2-plateau ~/CP2/v2/hpc/train.sbatch A2 plateau
+   sbatch --job-name=a3-plateau ~/CP2/v2/hpc/train.sbatch A3 plateau
+   ```
 
 Watch jobs with `squeue -u $USER` or Jobs -> Active Jobs; cancel with `scancel <job id>`.
 Use the same GPU type for every classifier run so the comparisons stay fair. Download only small
@@ -136,16 +165,25 @@ Commit `v2/*.py`, `v2/hpc/*.sbatch`, `v2/README.md` and `v2/requirements_v2.txt`
 main results is tagged `v1-final` (`git checkout v1-final` returns to it). Run outputs live under
 `environment/`, which `.gitignore` already excludes.
 
-## Tested before delivery (5 Dec 2026, Claude workspace, CPU only)
+## Tests (CPU only)
+
+5 Dec 2026:
 
 Smoke PASS for both schedulers; a 3-epoch run on 4 training + 4 validation images that was
 interrupted in epoch 2, resumed from `last.pt` and stopped early as expected; `compare_v2.py`
 reproduced the v1 A2 and A3 best-epoch validation QWK, macro-F1 and accuracy from their saved files,
 and its metric code matched `train_v1.metrics_from_confusion` on 2,000 random confusion matrices.
-These tests used random stand-in backbone weights (no internet in the workspace) and tiny subsets:
+These tests used random stand-in backbone weights (no internet on the test machine) and tiny subsets:
 they check the code paths, not accuracy. The laptop smoke in step 1 is the first real check.
 
-`time_v2.py` (7 Dec 2026, Claude workspace, CPU): ran on the 4 accepted training images; it opened
+`time_v2.py` (7 Dec 2026): ran on the 4 accepted training images; it opened
 only training images, saved only its JSON, and produced every field; `hpc/setup_data.sbatch` passed a
 complete mock archive and stopped on a missing image and on a missing archive; `hpc/gpu_check.sbatch`
 ran both smokes (PASS) and stopped cleanly when the timing step failed on purpose.
+
+Boundary weight γ 50 (9 Dec 2026): only `train_v2.py` changed (the v1 files are
+unchanged). A scripted test recorded the boundary weight of every superpixel call: 50 for A1/A3 and 0 for
+A0/A2, in the training path (`train_v1.train_group`) and in the validation path; every checkpoint stores
+the weight and resuming with a different weight is refused. Both smoke checks PASS; the A1/A3 superpixels
+of the four smoke images all differ from the γ 2 ones. The fit/resume test of the lowest-loss checkpoint
+and the GPU-memory records still passes.

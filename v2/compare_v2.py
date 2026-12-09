@@ -13,7 +13,7 @@ images; every bootstrap resample draws image positions with replacement and
 scores both runs on that same draw ("paired"). The interval for B - A is the
 2.5th to 97.5th percentile of the resampled differences.
 
---pilot applies the decision rule fixed before the pilot (evidence pack, section 2):
+--pilot applies the decision rule fixed before the pilot:
 A must be the cosine run and B the ReduceLROnPlateau run, same variant and settings
 apart from the schedule. If the 95% interval of QWK(B) - QWK(A) lies above 0, use
 ReduceLROnPlateau for all remaining runs; otherwise keep cosine.

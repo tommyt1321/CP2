@@ -10,23 +10,31 @@ Run from the project root (C:\CP2), always naming the learning-rate schedule:
 
 What differs from train_v1.py (the v1 files are imported, never edited):
   * up to 100 epochs; early stopping on the validation weighted loss
-    (patience 10, min_delta 0) instead of validation QWK (patience 7, min_delta 1e-4);
+    (patience 15, min_delta 0) instead of validation QWK (patience 7, min_delta 1e-4);
   * the kept checkpoint is unchanged: highest validation QWK, macro-F1 breaks ties;
   * --scheduler cosine : CosineAnnealingLR, T_max = epochs (100), eta_min 0, stepped every epoch;
-    --scheduler plateau: ReduceLROnPlateau on the validation weighted loss, factor 0.5,
-                         patience 4, relative threshold 1e-4, cooldown 0, min_lr 1e-7;
+    --scheduler plateau: ReduceLROnPlateau on the validation weighted loss with the PyTorch
+                         defaults (factor 0.1, patience 10, relative threshold 1e-4, cooldown 0)
+                         and min_lr 1e-7 as a floor;
   * validation_epoch_XXXX.npz also stores logits and softmax probabilities;
-  * outputs go to environment/data_audit/training_v2/run_*.
+  * besides best_epoch_XXXX.pt (highest validation QWK) it keeps lowest_loss_epoch_XXXX.pt (lowest
+    validation weighted loss) and records the run's peak GPU memory (allocated and reserved);
+  * outputs go to environment/data_audit/training_v2/run_*;
+  * boundary-aware SLIC (A1, A3) uses the boundary weight gamma = 50 instead of v1's 2; plain SLIC
+    (A0, A2) stays 0. After per-image max normalisation the edges inside the retina are faint, so
+    gamma 2 barely changed the superpixels. The weight is stored in every checkpoint and summary.
+    The v1 scripts (evaluate_v1, xai_test_v1, idrid_*_v1, the demo) hard-code 2: never run them on
+    v2 A1/A3 checkpoints; read 'boundary_weight' from the checkpoint.
 Everything else is v1: split, preprocessing, augmentation, A0-A3 model, AdamW
 (1e-5 backbone / 1e-4 new layers, weight decay 1e-4), batch 2 x accumulation 2,
 gradient clipping 1.0, float32, train-only class weights, seed 42.
 
 Smoke mode (default) checks the new pieces without reading validation or test
-images: schedule and early-stopping arithmetic on fixed loss sequences, then two
-real updates per variant on the four accepted TRAIN images with a checkpoint
-round trip (model, optimizer, scheduler, RNG). Formal training requires a smoke
+images: schedule and early-stopping arithmetic on fixed loss sequences, the boundary
+weight used for the superpixels, then two real updates per variant on the four
+accepted TRAIN images with a checkpoint round trip (model, optimizer, scheduler, RNG). Formal training requires a smoke
 PASS with the same settings, scheduler, code, data, versions and device type.
-Background: claude/CP2_v2_decisions_evidence_pack_2026-12-04.md, section 2.
+Settings fixed on 8 Dec 2026; boundary weight changed on 9 Dec 2026.
 """
 import sys
 from pathlib import Path
@@ -57,29 +65,74 @@ classifier = t1.classifier
 require = t1.require
 fingerprint = t1.fingerprint
 
+# ---------------------------------------------------------------- boundary weight (changed 9 Dec 2026)
+# train_v1.prepare_microbatch hard-codes the boundary weight: 2.0 for boundary-aware SLIC (A1, A3) and 0 for
+# plain SLIC (A0, A2). v2 uses 50 for boundary-aware SLIC; plain SLIC is unchanged.
+BOUNDARY_WEIGHT = {'slic': 0.0, 'boundary_slic': 50.0}
+V1_BOUNDARY_WEIGHT = {'slic': 0.0, 'boundary_slic': 2.0}
+
+
+def prepare_microbatch(dataset, indices, method, device):
+    """train_v1.prepare_microbatch with the v2 boundary weight; every other step is the same."""
+    require(method in BOUNDARY_WEIGHT, f'Unknown superpixel method: {method}')
+    samples = [dataset[i] for i in indices]
+    cnn = torch.stack([s['cnn'] for s in samples]).to(device)
+    labels = torch.tensor([s['label'] for s in samples], dtype=torch.long, device=device)
+    maps = []
+    # All geometry comes from the exact same augmented RGB as each CNN tensor.
+    with torch.no_grad():
+        for sample in samples:
+            details = t1.bm.boundary_map(sample['rgb'], return_details=True)
+            maps.append(t1.sp.segment_superpixels(details['lab'], details['boundary'][0],
+                                                  boundary_weight=BOUNDARY_WEIGHT[method])['labels'])
+    return {'cnn': cnn, 'labels': labels, 'maps': maps, 'ids': [s['id_code'] for s in samples]}
+
+
+# train_v1.train_group looks prepare_microbatch up in train_v1's namespace at call time, so this one
+# assignment gives the training updates the v2 weight without editing the v1 file; validation below
+# calls the v2 function directly. The smoke check verifies both.
+t1.prepare_microbatch = prepare_microbatch
+
 VERSION = 'training_v2'
 SCHEDULERS = ('cosine', 'plateau')
 SETTINGS = {k: v for k, v in t1.SETTINGS.items() if k not in ('min_qwk_delta',)}
 SETTINGS.update({
-    'epochs': 100, 'patience': 10, 'min_loss_delta': 0.0, 'scheduler_name': None,
+    'boundary_weight': dict(BOUNDARY_WEIGHT),
+    'boundary_weight_change': 'v2, 9 Dec 2026: boundary-aware SLIC (A1, A3) uses gamma 50 instead of 2; plain '
+                              'SLIC (A0, A2) stays 0. After per-image max normalisation the interior edges are '
+                              'faint (99th percentile 0.17-0.19), so gamma 2 barely changed the superpixels; on '
+                              '100 training images gamma 50 gave 94% of the largest edge-adherence gain (gamma 2: '
+                              '25%) for a 7.4% loss of shape regularity',
+    'epochs': 100, 'patience': 15, 'min_loss_delta': 0.0, 'scheduler_name': None,
     'cosine': {'T_max': 'epochs', 'eta_min': 0.0, 'step': 'once after each training epoch'},
-    'plateau': {'monitor': 'validation weighted loss', 'mode': 'min', 'factor': 0.5, 'patience': 4,
+    'plateau': {'monitor': 'validation weighted loss', 'mode': 'min', 'factor': 0.1, 'patience': 10,
                 'threshold': 1e-4, 'threshold_mode': 'rel', 'cooldown': 0, 'min_lr': 1e-7, 'eps': 1e-8,
                 'step': 'once after each validation, with the validation weighted loss'},
     'scheduler': 'chosen per run: cosine or plateau (see scheduler_name)',
     'early_stopping': 'stop when the validation weighted loss has not fallen below its best value '
-                      '(min_delta 0) for 10 consecutive epochs; QWK does not affect stopping',
+                      '(min_delta 0) for 15 consecutive epochs; QWK does not affect stopping',
     'selection': 'strictly highest validation QWK; numerical QWK tie uses higher macro-F1 (unchanged from v1)',
     'validation_outputs': 'id_codes, labels, predictions, logits, probabilities per epoch',
-    'protocol_change': 'v2: early stopping on validation loss, max 100 epochs (supervisor, CP2); '
-                       'schedule decided by the pilot (A3 cosine vs plateau, validation only)',
+    'checkpoints': 'best_epoch_XXXX.pt (highest validation QWK, the evaluated model), lowest_loss_epoch_XXXX.pt '
+                   '(lowest validation weighted loss, kept for later analysis), last.pt (resume)',
+    'gpu_memory_record': 'peak torch.cuda.max_memory_allocated and max_memory_reserved in MiB, maximum over '
+                         'every process of the run (resumes included); per epoch in the history and in the summary',
+    'protocol_change': 'v2, fixed 8 Dec 2026 after the A3 pilot: early stopping on the validation weighted '
+                       'loss, patience 15, max 100 epochs - in v1 the best validation QWK came 6-11 epochs '
+                       'after the loss minimum, and replaying the v1 logs, patience 15 kept every best '
+                       'checkpoint while patience 10 lost the A0 one; ReduceLROnPlateau on the same loss with '
+                       'the PyTorch defaults (factor 0.1, patience 10: the reduction comes after the 11th '
+                       'non-improving epoch, a cooldown before the stop at 15) and min_lr 1e-7 as a floor',
 })
 SOURCES = {**t1.SOURCES,
     'plateau_api': 'https://docs.pytorch.org/docs/stable/generated/torch.optim.lr_scheduler.ReduceLROnPlateau.html',
-    'plateau_precedent': 'Akter et al. (2025): ReduceLROnPlateau on validation loss (factor 0.1, patience 7, '
+    'plateau_precedent': 'Consistent precedent only, not the reason for our values: '
+                         'Akter et al. (2025): ReduceLROnPlateau on validation loss (factor 0.1, patience 7, '
                          'min_lr 1e-7) with early stopping on validation loss (patience 15); PMC12680365 Table 3',
-    'decision_record': 'claude/CP2_v2_decisions_evidence_pack_2026-12-04.md section 2; '
-                       'claude/CP2_lr_schedule_literature_review_2026-12-04.md',
+    'boundary_weight_precedent': 'Consistent precedent only, not the reason for our value: SCALP sets gamma = 50 '
+                                 '(Giraud et al., 2018, Computer Vision and Image Understanding 170:1-13, Eq. 7, '
+                                 'section 3.1.3; public code https://github.com/rgiraud/scalp), also run by '
+                                 'Barcelos et al. (2024), ACM Computing Surveys 56(8)',
 }
 
 
@@ -131,7 +184,9 @@ def step_after_validation(scheduler, validation_loss, cfg):
 def new_state():
     return {'best': None, 'best_epoch': None, 'best_val_loss': None, 'best_loss_epoch': None,
             'bad_epochs': 0, 'lr_reductions': 0, 'history': [],
-            'best_checkpoint_file': None, 'best_checkpoint_sha256': None}
+            'best_checkpoint_file': None, 'best_checkpoint_sha256': None,
+            'lowest_loss_checkpoint_file': None, 'lowest_loss_checkpoint_sha256': None,
+            'cuda_peak_allocated_mib': None, 'cuda_peak_reserved_mib': None}
 
 
 def update_selection(state, metrics, epoch, cfg):
@@ -155,14 +210,14 @@ def update_selection(state, metrics, epoch, cfg):
 
 # ---------------------------------------------------------------- validation
 def evaluate(model, dataset, weights, batch_size, device, progress=None):
-    """train_v1.evaluate plus logits and softmax probabilities (validation only)."""
+    """train_v1.evaluate plus logits and softmax probabilities (validation only), with the v2 boundary weight."""
     require(dataset.split == 'validation', 'Formal evaluation uses validation only; test is not supported.')
     model.eval(); cm = np.zeros((5, 5), dtype=np.int64); numerator = denominator = 0.
     ids, targets, predictions, logits_all = [], [], [], []
     with torch.no_grad():
         for start in range(0, len(dataset), batch_size):
             indices = list(range(start, min(start + batch_size, len(dataset))))
-            batch = t1.prepare_microbatch(dataset, indices, model.superpixel_method, device)
+            batch = prepare_microbatch(dataset, indices, model.superpixel_method, device)
             logits = model(batch['cnn'], batch['maps'], segmentation_method=model.superpixel_method)['logits']
             num = F.cross_entropy(logits, batch['labels'], weight=weights, reduction='sum')
             require(bool(torch.isfinite(num)), 'Nonfinite validation loss.')
@@ -181,6 +236,7 @@ def evaluate(model, dataset, weights, batch_size, device, progress=None):
 # ---------------------------------------------------------------- checkpoints
 def checkpoint_payload(model, optimizer, scheduler, signature, kind, epoch, global_step, state, cfg):
     return {'version': VERSION, 'kind': kind, 'signature': signature, 'variant': model.variant,
+            'boundary_weight': BOUNDARY_WEIGHT[model.superpixel_method],
             'scheduler_name': cfg['scheduler_name'], 'epoch_completed': epoch, 'global_step': global_step,
             'model': t1.cpu_tree(model.state_dict()), 'optimizer': t1.cpu_tree(optimizer.state_dict()),
             'scheduler': t1.cpu_tree(scheduler.state_dict()), 'rng': t1.rng_state(),
@@ -191,8 +247,10 @@ def load_checkpoint(path, model, optimizer, scheduler, signature, kind, cfg):
     payload = torch.load(path, map_location='cpu', weights_only=True)
     require(payload.get('version') == VERSION and payload.get('kind') == kind and
             payload.get('signature') == signature and payload.get('variant') == model.variant and
+            payload.get('boundary_weight') == BOUNDARY_WEIGHT[model.superpixel_method] and
             payload.get('scheduler_name') == cfg['scheduler_name'],
-            'Checkpoint kind/variant/scheduler/settings/data/code/environment differs; smoke cannot resume formal training.')
+            'Checkpoint kind/variant/boundary weight/scheduler/settings/data/code/environment differs; '
+            'smoke cannot resume formal training.')
     model.load_state_dict(payload['model'], strict=True)
     scheduler.load_state_dict(payload['scheduler']); optimizer.load_state_dict(payload['optimizer'])
     t1.restore_rng(payload['rng'])
@@ -223,11 +281,12 @@ def schedule_and_stopping_checks(cfg):
         a = torch.nn.Parameter(torch.zeros(1)); b = torch.nn.Parameter(torch.zeros(1))
         opt = torch.optim.AdamW([{'params': [a], 'lr': cfg['backbone_lr'], 'name': 'backbone_decay'},
                                  {'params': [b], 'lr': cfg['new_lr'], 'name': 'new_decay'}])
-        opt.step()  # no gradients, so nothing changes; avoids PyTorch's scheduler-before-optimizer warning
-        return opt, make_scheduler(opt, {**cfg, 'scheduler_name': scheduler_name})
+        sch = make_scheduler(opt, {**cfg, 'scheduler_name': scheduler_name})
+        opt.step()  # no gradients, so nothing changes; after the scheduler exists, so PyTorch's step-order check sees it
+        return opt, sch
 
     # 1) ReduceLROnPlateau against the reference, through the minimum LR, with a mid-run state round trip.
-    losses = [1.0, 0.95, 0.9, 0.9, 0.91, 0.9, 0.905, 0.92, 0.85] + [0.85] * 60
+    losses = [1.0, 0.95, 0.9, 0.9, 0.91, 0.9, 0.905, 0.92, 0.85] + [0.85] * 120
     expected = plateau_reference(losses, [cfg['backbone_lr'], cfg['new_lr']], cfg['plateau'])
     opt, sch = tiny('plateau'); got = []
     for i, loss in enumerate(losses):
@@ -238,10 +297,22 @@ def schedule_and_stopping_checks(cfg):
     for e, (x, y) in enumerate(zip(got, expected)):
         require(all(math.isclose(u, v, rel_tol=1e-12, abs_tol=1e-18) for u, v in zip(x, y)),
                 f'ReduceLROnPlateau differs from the reference at step {e + 1}.')
-    first_cut = next(i for i, row in enumerate(got) if row[0] < cfg['backbone_lr']) + 1
-    require(first_cut == 8, f'First LR halving expected after step 8 (best at 3, then 5 bad), got {first_cut}.')
-    require(min(r[0] for r in got) == cfg['plateau']['min_lr'] and min(r[1] for r in got) == cfg['plateau']['min_lr'],
-            'Minimum LR floor was not reached/kept.')
+    # First reduction after exactly patience + 1 non-improving steps, by `factor` (best at step 2).
+    p = cfg['plateau']; opt, sch = tiny('plateau'); first_cut = None
+    for step, loss in enumerate([1.0, 0.9] + [0.9] * (p['patience'] + 1), start=1):
+        sch.step(loss)
+        if first_cut is None and opt.param_groups[0]['lr'] < cfg['backbone_lr']:
+            first_cut = step
+    require(first_cut == p['patience'] + 3,
+            f"First LR reduction expected after step {p['patience'] + 3} (best at 2, then patience + 1 bad), got {first_cut}.")
+    require(all(math.isclose(g['lr'], max(base * p['factor'], p['min_lr']), rel_tol=1e-12)
+                for g, base in zip(opt.param_groups, (cfg['backbone_lr'], cfg['new_lr']))),
+            'First LR reduction did not multiply the rates by factor.')
+    # Floor reached and never crossed. With factor 0.1 the rate lands on min_lr only up to rounding
+    # (1e-5 * 0.1 * 0.1 is not exactly 1e-7), and PyTorch then skips the last change because it is below eps.
+    floor = cfg['plateau']['min_lr']
+    require(all(math.isclose(min(r[i] for r in got), floor, rel_tol=1e-9, abs_tol=0.0) for i in (0, 1)) and
+            all(lr >= floor * (1 - 1e-12) for r in got for lr in r), 'Minimum LR floor was not reached/kept.')
 
     # 2) Cosine: T_max = epochs, eta_min 0, with a mid-run state round trip.
     opt, sch = tiny('cosine')
@@ -255,8 +326,10 @@ def schedule_and_stopping_checks(cfg):
             opt, sch = tiny('cosine'); sch.load_state_dict(saved_s); opt.load_state_dict(saved_o)
 
     # 3) Early stopping on validation loss and checkpoint on QWK are independent.
-    loss_seq = [1.0, 0.9, 0.8, 0.75, 0.74, 0.74, 0.73, 0.70] + [0.70, 0.71, 0.72, 0.70, 0.75, 0.76, 0.80, 0.79, 0.78, 0.81, 0.70]
-    qwk_seq = [0.70, 0.80, 0.86, 0.84, 0.85, 0.83, 0.85, 0.84] + [0.84] * 11
+    tail = [0.70, 0.71, 0.72, 0.70, 0.75, 0.76, 0.80, 0.79, 0.78, 0.81, 0.70]
+    tail += [0.72] * max(0, cfg['patience'] + 1 - len(tail))  # long enough for any patience
+    loss_seq = [1.0, 0.9, 0.8, 0.75, 0.74, 0.74, 0.73, 0.70] + tail
+    qwk_seq = [0.70, 0.80, 0.86, 0.84, 0.85, 0.83, 0.85, 0.84] + [0.84] * len(tail)
     state = new_state(); stop_epoch = None; best_epochs = []
     for epoch, (loss, q) in enumerate(zip(loss_seq, qwk_seq), start=1):
         best, stop = update_selection(state, {'qwk': q, 'macro_f1': 0.5, 'weighted_loss': loss}, epoch, cfg)
@@ -270,7 +343,7 @@ def schedule_and_stopping_checks(cfg):
     kept, _ = update_selection(tie, {'qwk': 0.8, 'macro_f1': 0.5, 'weighted_loss': 1.1}, 2, cfg)
     require(kept and tie['best_epoch'] == 2, 'Macro-F1 tie-break on equal QWK failed.')
     return {'plateau_matches_reference_through_min_lr_with_state_roundtrip': True,
-            'plateau_first_halving_after_5_bad_epochs': True,
+            'plateau_first_reduction_after_patience_plus_1_bad_epochs': True,
             'cosine_matches_formula_T_max_epochs_with_state_roundtrip': True,
             'early_stopping_on_validation_loss_min_delta_0': True,
             'checkpoint_on_QWK_independent_of_stopping': True, 'macro_f1_tie_break': True}
@@ -303,8 +376,33 @@ def find_smoke_run(root, chosen, core_fingerprint):
 
 
 # ---------------------------------------------------------------- smoke
+def boundary_weight_check(project, ids, cfg):
+    """The v2 weight reaches every superpixel map (the four accepted TRAIN images, epoch-0 augmentation)."""
+    require(t1.prepare_microbatch is prepare_microbatch, 'train_v1.prepare_microbatch is not the v2 version.')
+    lookup = {r['id_code']: r for r in project['rows']['train']}
+    dataset = d.AptosDataset(project, 'train', seed=cfg['seed'], verify_file_hash=True)
+    dataset.rows = [lookup[i] for i in ids]  # local dataset view only; project/split CSV unchanged
+    dataset.set_epoch(0); cpu = torch.device('cpu'); differs = 0
+    for index in range(len(ids)):
+        details = t1.bm.boundary_map(dataset[index]['rgb'], return_details=True)
+        maps = {}
+        for method, weight in BOUNDARY_WEIGHT.items():
+            maps[method] = torch.as_tensor(prepare_microbatch(dataset, [index], method, cpu)['maps'][0])
+            expected = t1.sp.segment_superpixels(details['lab'], details['boundary'][0], boundary_weight=weight)['labels']
+            require(torch.equal(maps[method], torch.as_tensor(expected)),
+                    f'{method}: superpixels do not match boundary weight {weight}.')
+        v1 = t1.sp.segment_superpixels(details['lab'], details['boundary'][0],
+                                       boundary_weight=V1_BOUNDARY_WEIGHT['boundary_slic'])['labels']
+        differs += int(not torch.equal(maps['boundary_slic'], torch.as_tensor(v1)))
+    require(differs > 0, 'Boundary weight 50 gave the same superpixels as weight 2 on all four images.')
+    return {'boundary_weight_v2': dict(BOUNDARY_WEIGHT), 'train_v1_prepare_microbatch_is_v2': True,
+            'superpixels_match_v2_boundary_weight': True,
+            'boundary_slic_maps_differ_from_v1_weight': f'{differs}/{len(ids)}'}
+
+
 def smoke_check(project, weights, ids, provenance, cfg, device, output, progress):
-    checks = t1.technical_checks(cfg); checks.update(schedule_and_stopping_checks(cfg)); results = {}
+    checks = t1.technical_checks(cfg); checks.update(schedule_and_stopping_checks(cfg))
+    checks.update(boundary_weight_check(project, ids, cfg)); results = {}
     lookup = {r['id_code']: r for r in project['rows']['train']}
     for variant in classifier.ABLATIONS:
         t1.seed_runtime(cfg['seed'])
@@ -377,6 +475,7 @@ def smoke_check(project, weights, ids, provenance, cfg, device, output, progress
                   f'BN train=PASS | loss={stats["loss"]:.5f} (diagnostic)', flush=True)
             del probe, reference, payload
         results[variant] = {'train_image_ids': ids, 'optimizer_steps': 2, 'steps': steps,
+                            'boundary_weight': BOUNDARY_WEIGHT[classifier.ABLATIONS[variant][0]],
                             'trainable_parameters': sum(p.numel() for p in model.parameters()),
                             'checkpoint_file': checkpoint.name, 'checkpoint_sha256': d.sha256(checkpoint),
                             'checkpoint_restored_before_second_step': True}
@@ -409,12 +508,18 @@ def fit(project, weights, provenance, cfg, variant, device, output, progress, re
     if resume is not None:
         loaded = load_checkpoint(resume, model, optimizer, scheduler, signature, 'train', cfg)
         start_epoch = loaded['epoch_completed']; global_step = loaded['global_step']; state = loaded['selection_state']
+        for key, value in new_state().items():
+            state.setdefault(key, value)
         require(0 < start_epoch < cfg['epochs'], 'Checkpoint already reached the requested epoch limit.')
         require(state['bad_epochs'] < cfg['patience'], 'Checkpoint already triggered early stopping.')
         best_name = state['best_checkpoint_file']
         require(isinstance(best_name, str) and Path(best_name).name == best_name and
                 (output / best_name).is_file() and d.sha256(output / best_name) == state['best_checkpoint_sha256'],
                 'Best checkpoint missing/changed in resumed run.')
+        low_name = state['lowest_loss_checkpoint_file']
+        require(isinstance(low_name, str) and Path(low_name).name == low_name and
+                (output / low_name).is_file() and d.sha256(output / low_name) == state['lowest_loss_checkpoint_sha256'],
+                'Lowest-loss checkpoint missing/changed in resumed run.')
     train = d.AptosDataset(project, 'train', seed=cfg['seed'], verify_file_hash=True)
     val = d.AptosDataset(project, 'validation', seed=cfg['seed'], verify_file_hash=True)
     progress.updates = global_step; stop = False
@@ -435,10 +540,16 @@ def fit(project, weights, provenance, cfg, variant, device, output, progress, re
         lr_next = [g['lr'] for g in optimizer.param_groups]
         if cfg['scheduler_name'] == 'plateau' and any(n < u for n, u in zip(lr_next, lrs)):
             state['lr_reductions'] += 1
+        if device.type == 'cuda':
+            for key, value in (('cuda_peak_allocated_mib', torch.cuda.max_memory_allocated(device)),
+                               ('cuda_peak_reserved_mib', torch.cuda.max_memory_reserved(device))):
+                state[key] = max(value / 2**20, state[key] or 0.)
         row = {'epoch': epoch + 1, 'optimizer_steps': global_step, 'train_weighted_loss': numerator / denominator,
                'validation': metrics, 'lr_used': lrs, 'lr_next': lr_next,
                'elapsed_seconds': time.perf_counter() - started, 'bad_epochs': state['bad_epochs'],
-               'best_val_loss_so_far': state['best_val_loss'], 'best_qwk_epoch_so_far': state['best_epoch']}
+               'best_val_loss_so_far': state['best_val_loss'], 'best_qwk_epoch_so_far': state['best_epoch'],
+               'cuda_peak_allocated_mib_so_far': state['cuda_peak_allocated_mib'],
+               'cuda_peak_reserved_mib_so_far': state['cuda_peak_reserved_mib']}
         state['history'].append(row)
         previous_best = state['best_checkpoint_file']
         if best_update:
@@ -446,12 +557,21 @@ def fit(project, weights, provenance, cfg, variant, device, output, progress, re
             t1.atomic_checkpoint(output / state['best_checkpoint_file'],
                                  checkpoint_payload(model, optimizer, scheduler, signature, 'train', epoch + 1, global_step, state, cfg))
             state['best_checkpoint_sha256'] = d.sha256(output / state['best_checkpoint_file'])
+        previous_lowest = state['lowest_loss_checkpoint_file']
+        if state['best_loss_epoch'] == epoch + 1:
+            state['lowest_loss_checkpoint_file'] = f'lowest_loss_epoch_{epoch + 1:04d}.pt'; state['lowest_loss_checkpoint_sha256'] = None
+            t1.atomic_checkpoint(output / state['lowest_loss_checkpoint_file'],
+                                 checkpoint_payload(model, optimizer, scheduler, signature, 'train', epoch + 1, global_step, state, cfg))
+            state['lowest_loss_checkpoint_sha256'] = d.sha256(output / state['lowest_loss_checkpoint_file'])
         np.savez_compressed(output / f'validation_epoch_{epoch + 1:04d}.npz', **predictions)
         t1.atomic_checkpoint(output / 'last.pt', checkpoint_payload(model, optimizer, scheduler, signature, 'train', epoch + 1, global_step, state, cfg))
         d.write_json(output / 'training_history_v2.json', state['history'])
         if best_update and previous_best and previous_best != state['best_checkpoint_file']:
             old_best = output / previous_best
             if old_best.is_file(): old_best.unlink()
+        if previous_lowest and previous_lowest != state['lowest_loss_checkpoint_file']:
+            old_lowest = output / previous_lowest
+            if old_lowest.is_file(): old_lowest.unlink()
         print(f'Epoch {epoch + 1}/{cfg["epochs"]} | train CE={row["train_weighted_loss"]:.5f} | '
               f'val CE={metrics["weighted_loss"]:.5f} (best {state["best_val_loss"]:.5f}, bad {state["bad_epochs"]}/{cfg["patience"]}) | '
               f'val QWK={metrics["qwk"]:.5f} | macro-F1={metrics["macro_f1"]:.5f} | best QWK epoch={state["best_epoch"]} | '
@@ -459,12 +579,16 @@ def fit(project, weights, provenance, cfg, variant, device, output, progress, re
         if stop: break
     t1.verify_readonly(project, provenance, [])
     summary = {'status': 'TRAINING_COMPLETE', 'version': VERSION, 'mode': 'train', 'variant': variant,
+               'boundary_weight': BOUNDARY_WEIGHT[model.superpixel_method],
                'scheduler_name': cfg['scheduler_name'], 'epochs_completed': len(state['history']),
                'optimizer_steps': global_step, 'best_epoch': state['best_epoch'],
                'best_validation_metrics': state['best'], 'best_loss_epoch': state['best_loss_epoch'],
                'best_validation_loss': state['best_val_loss'], 'stopped_early': stop,
                'lr_reductions': state['lr_reductions'], 'train_images': len(train), 'validation_images': len(val),
                'test_images_read': 0, 'best_checkpoint': state['best_checkpoint_file'], 'last_checkpoint': 'last.pt',
+               'lowest_loss_checkpoint': state['lowest_loss_checkpoint_file'],
+               'CUDA_peak_allocated_mib': state['cuda_peak_allocated_mib'],
+               'CUDA_peak_reserved_mib': state['cuda_peak_reserved_mib'],
                'elapsed_seconds_this_process': time.perf_counter() - STARTED,
                'limitation': 'Validation selects the checkpoint and stops training; test and external evaluation remain separate.'}
     d.write_json(output / 'training_summary_v2.json', summary)
@@ -482,7 +606,7 @@ def main():
     parser.add_argument('--classifier-run', type=Path); parser.add_argument('--smoke-run', type=Path)
     parser.add_argument('--resume', type=Path)
     parser.add_argument('--batch-size', type=int, choices=[1, 2, 4], default=2)
-    parser.add_argument('--epochs', type=int, default=100); parser.add_argument('--patience', type=int, default=10)
+    parser.add_argument('--epochs', type=int, default=100); parser.add_argument('--patience', type=int, default=15)
     parser.add_argument('--backbone-lr', type=float, default=1e-5); parser.add_argument('--new-lr', type=float, default=1e-4)
     parser.add_argument('--weight-decay', type=float, default=1e-4); parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--synthetic-manifest', type=Path,
@@ -536,6 +660,8 @@ def main():
             print('Plateau schedule vs reference: PASS | Cosine T_max=epochs: PASS | Early stop on validation loss: PASS | '
                   'Checkpoint on QWK: PASS')
             print('Weighted accumulation: PASS | All active module updates: PASS | CNN BN train: PASS | Probabilities: PASS')
+            print(f"Boundary weight: A1/A3 = {BOUNDARY_WEIGHT['boundary_slic']:g} (v1: 2), A0/A2 = 0 | "
+                  f"superpixels match: PASS | differ from v1 maps: {summary['checks']['boundary_slic_maps_differ_from_v1_weight']}")
             print('Model/optimizer/scheduler/RNG checkpoint restore: PASS | Validation/test images read: 0')
             if device.type == 'cuda':
                 print(f'CUDA peak allocated: {summary["CUDA_peak_allocated_mib"]:.1f} MiB')
