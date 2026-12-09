@@ -1,0 +1,14 @@
+# Stable Diffusion LoRA environment (~/envs/sd). It is a virtual environment created from ~/envs/cp2 with
+# --system-site-packages, so it uses the PyTorch of the classifier environment (torch 2.12.1, CUDA 12.6,
+# torchvision 0.27.1, numpy 2.5.2, pillow 12.3.0) and installs only the packages below into ~/envs/sd.
+# hpc/setup_sd.sbatch installs them and checks that ~/envs/cp2 is unchanged.
+diffusers==0.43.0
+transformers==5.27.0
+accelerate==1.16.0
+peft==0.22.0
+huggingface_hub==2.6.0
+safetensors==0.8.0
+tokenizers==0.23.3
+ftfy==6.3.1
+tensorboard==2.22.0
+Jinja2==3.1.6
