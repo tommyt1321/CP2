@@ -5,12 +5,14 @@ validation loss and up to 100 epochs. A pilot on A3 compared the two learning-ra
 the schedule and its settings were fixed on 8 Dec 2026 (step 3).
 The v1 files in the project root are imported unchanged; v1 results stay the CP2 main results.
 On 9 Dec 2026 the boundary weight γ of A1/A3 was raised from 2 to 50 (see the table below).
+On 10 Dec 2026 worker processes took over the per-image CPU work (augmentation, boundary map,
+superpixels) so the GPU waits less; the model inputs and results are unchanged (see the table below).
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `train_v2.py` | Training with the v2 rules. `--mode smoke` (default) checks everything on 4 training images; `--mode train` runs one variant. |
+| `train_v2.py` | Training with the v2 rules. `--mode smoke` (default) checks everything on training images only (16 for the worker check, 4 for the updates); `--mode train` runs one variant. |
 | `compare_v2.py` | Paired bootstrap of two runs on their saved validation predictions; `--pilot` applies the schedule decision rule. |
 | `requirements_v2.txt` | Library versions (same as the laptop v1 environment) and install commands. |
 | `time_v2.py` | Estimates the epoch time on the current machine (a few real updates; nothing saved except a small JSON). |
@@ -30,9 +32,15 @@ On 9 Dec 2026 the boundary weight γ of A1/A3 was raised from 2 to 50 (see the t
 | Validation file per epoch | ids, labels, predictions | + logits and softmax probabilities |
 | Output folder | `environment/data_audit/training_v1/` | `environment/data_audit/training_v2/` |
 | Boundary weight γ of boundary-aware SLIC (A1, A3) | 2 | 50 (decided 9 Dec 2026); plain SLIC (A0, A2) stays 0 |
+| Image preparation (augmentation, boundary map, superpixels) | one image after another in the training process | worker processes prepare the coming images while the GPU trains (`--map-workers`, default CPUs − 1, at most 8; `0` = as in v1). Same inputs bit for bit: augmentation is seeded by (seed, epoch, image id), and the smoke compares worker output with the serial output |
 
 Unchanged: split, preprocessing, augmentation, model (apart from γ above), AdamW (1e-5 backbone, 1e-4 new layers,
 weight decay 1e-4), batch 2 × accumulation 2, gradient clipping 1.0, float32, class weights, seed 42.
+
+Why worker processes: on SACF the GPU was about 3% busy (job 9249) because each image's superpixels take
+about 0.5–0.8 s on the CPU while the GPU step for a batch of 2 takes a few tens of milliseconds, and the
+training process used only about 3 of the node's 8 CPUs. The batch size stays 2 × 2 for comparability
+with v1, so the GPU will still be far from fully used; the gain is a shorter epoch on the same node.
 
 ## Step 1 — smoke check (laptop now, and again on the HPC)
 
@@ -43,10 +51,13 @@ python v2/train_v2.py --scheduler plateau
 python v2/train_v2.py --scheduler cosine
 ```
 
-Each takes about a minute and must end with `V2 SMOKE CHECK: PASS`. It checks the schedule and
+Each takes a few minutes and must end with `V2 SMOKE CHECK: PASS`. It checks the schedule and
 early-stopping arithmetic against references, checks that every superpixel map uses the v2 boundary
-weight (A1/A3 50, A0/A2 0), then makes two real updates per variant on the four
-accepted training images with a checkpoint round trip. It reads no validation or test images.
+weight (A1/A3 50, A0/A2 0), checks that the worker processes give the same CNN tensors and superpixel
+maps as the serial path bit for bit (16 training images, both superpixel methods, with and without
+augmentation), then makes two real updates per variant on the four accepted training images with a
+checkpoint round trip. It reads no validation or test images. A formal run with worker processes
+needs a smoke that ran with worker processes.
 Formal training refuses to start unless a smoke PASS exists for exactly the same settings,
 scheduler, code, data, library versions and device type, so run the smoke again on the HPC.
 
@@ -154,6 +165,17 @@ Portal https://ondemand-sacf.sunway.edu.my (Open OnDemand + Slurm, cluster Lumie
    sbatch --job-name=a2-plateau ~/CP2/v2/hpc/train.sbatch A2 plateau
    sbatch --job-name=a3-plateau ~/CP2/v2/hpc/train.sbatch A3 plateau
    ```
+   These four jobs (submitted 9 Dec, 23:56) were cancelled early on 10 Dec to add the worker processes;
+   their unfinished run folders cannot be continued with the new code.
+8. Exp 1 again, with worker processes (10 Dec): `cd ~/CP2 && git pull`, move the cancelled run folders out
+   of the way so `status_v2.py` does not offer to continue them:
+   ```bash
+   cd ~/CP2/environment/data_audit/training_v2 && mkdir -p cancelled_20261210 && for r in run_*; do [ -f $r/training_config_v2.json ] && grep -q '"mode": "train"' $r/training_config_v2.json && [ ! -f $r/training_summary_v2.json ] && mv $r cancelled_20261210/; done; ls cancelled_20261210; cd ~
+   ```
+   then `sbatch ~/CP2/v2/hpc/gpu_check.sbatch`. Its log must show both smoke PASS lines, the line
+   `Worker processes: 7 | worker output = serial output, bit for bit: PASS (96 items, 16 TRAIN images)`
+   (7 on gpu-4c-l4-1g, which gives the job 8 CPUs), and a `V2 TIMING` block with the new epoch time
+   (9 Dec, serial: 0.494 h per A3 epoch). Then submit the four `sbatch` lines of step 7 again.
 
 Watch jobs with `squeue -u $USER` or Jobs -> Active Jobs; cancel with `scancel <job id>`.
 Use the same GPU type for every classifier run so the comparisons stay fair. Download only small
@@ -187,3 +209,16 @@ A0/A2, in the training path (`train_v1.train_group`) and in the validation path;
 the weight and resuming with a different weight is refused. Both smoke checks PASS; the A1/A3 superpixels
 of the four smoke images all differ from the γ 2 ones. The fit/resume test of the lowest-loss checkpoint
 and the GPU-memory records still passes.
+
+Worker processes (10 Dec 2026): only `train_v2.py` and `time_v2.py` changed. On the 8 local images,
+worker output equalled the serial output bit for bit (40 items: both superpixel methods, augmented epochs
+0–2 and without augmentation, training and validation images; workers use 1 CPU thread, the serial path
+4); a worker pass leaves the global CPU random-number state untouched; batches out of order, an unused
+batch or another superpixel method stop the run. A 3-epoch A3 run with 2 worker processes and the same run
+without workers were identical bit for bit (history, every validation file with logits and
+probabilities, and the model, optimizer and scheduler state of every checkpoint). A run stopped inside a
+worker pass left no worker process behind, and after resuming it was again identical to the uninterrupted
+run. Both smokes PASS with workers; their 8 update losses equal those of the 9 Dec serial smokes. The
+`spawn` start method (Windows) gives the same output. `time_v2.py` runs with workers. On this 2-core test
+machine 2 workers prepared images 1.3 times faster than the serial path; the SACF speed-up is measured by
+`time_v2.py` in `gpu_check.sbatch`.

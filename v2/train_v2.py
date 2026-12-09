@@ -24,17 +24,22 @@ What differs from train_v1.py (the v1 files are imported, never edited):
     (A0, A2) stays 0. After per-image max normalisation the edges inside the retina are faint, so
     gamma 2 barely changed the superpixels. The weight is stored in every checkpoint and summary.
     The v1 scripts (evaluate_v1, xai_test_v1, idrid_*_v1, the demo) hard-code 2: never run them on
-    v2 A1/A3 checkpoints; read 'boundary_weight' from the checkpoint.
+    v2 A1/A3 checkpoints; read 'boundary_weight' from the checkpoint;
+  * worker processes prepare the images (augmentation, boundary map, superpixels) while the GPU trains
+    (--map-workers, default: CPUs - 1, at most 8; 0 = in the training process as in v1). Same inputs:
+    augmentation is seeded per image and epoch, and the smoke checks worker output against the serial
+    output bit for bit.
 Everything else is v1: split, preprocessing, augmentation, A0-A3 model, AdamW
 (1e-5 backbone / 1e-4 new layers, weight decay 1e-4), batch 2 x accumulation 2,
 gradient clipping 1.0, float32, train-only class weights, seed 42.
 
 Smoke mode (default) checks the new pieces without reading validation or test
 images: schedule and early-stopping arithmetic on fixed loss sequences, the boundary
-weight used for the superpixels, then two real updates per variant on the four
-accepted TRAIN images with a checkpoint round trip (model, optimizer, scheduler, RNG). Formal training requires a smoke
-PASS with the same settings, scheduler, code, data, versions and device type.
-Settings fixed on 8 Dec 2026; boundary weight changed on 9 Dec 2026.
+weight used for the superpixels, worker output against serial output on 16 TRAIN images,
+then two real updates per variant on the four accepted TRAIN images with a checkpoint round
+trip (model, optimizer, scheduler, RNG). Formal training requires a smoke PASS with the same
+settings, scheduler, code, data, versions and device type.
+Settings fixed on 8 Dec 2026; boundary weight changed on 9 Dec 2026; worker processes added on 10 Dec 2026.
 """
 import sys
 from pathlib import Path
@@ -45,10 +50,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))  # v1 modules live in the project root
 
 import argparse
+import contextlib
 import copy
 from datetime import datetime, timezone
 import json
 import math
+import os
 import time
 from uuid import uuid4
 
@@ -72,26 +79,127 @@ BOUNDARY_WEIGHT = {'slic': 0.0, 'boundary_slic': 50.0}
 V1_BOUNDARY_WEIGHT = {'slic': 0.0, 'boundary_slic': 2.0}
 
 
-def prepare_microbatch(dataset, indices, method, device):
-    """train_v1.prepare_microbatch with the v2 boundary weight; every other step is the same."""
-    require(method in BOUNDARY_WEIGHT, f'Unknown superpixel method: {method}')
-    samples = [dataset[i] for i in indices]
-    cnn = torch.stack([s['cnn'] for s in samples]).to(device)
-    labels = torch.tensor([s['label'] for s in samples], dtype=torch.long, device=device)
-    maps = []
-    # All geometry comes from the exact same augmented RGB as each CNN tensor.
-    with torch.no_grad():
-        for sample in samples:
+# ---------------------------------------------------------------- image preparation in worker processes (10 Dec 2026)
+# Each image's augmentation, boundary map and superpixels run on the CPU and take most of an epoch, so the GPU
+# mostly waits (about 3% busy on SACF). Worker processes now prepare the coming images while the GPU trains.
+# The model inputs stay the same: augmentation is seeded by (seed, epoch, image id), not by process or order,
+# and the smoke checks that worker output equals the serial output bit for bit. --map-workers 0 keeps
+# everything in this process, as before.
+WORKER_TIMEOUT_SECONDS = 900  # a worker that returns nothing for 15 min stops the run instead of hanging it
+
+
+class PreparedImages(torch.utils.data.Dataset):
+    """One image as the model step needs it: CNN tensor, label, id and superpixel map."""
+
+    def __init__(self, dataset, method):
+        require(method in BOUNDARY_WEIGHT, f'Unknown superpixel method: {method}')
+        self.dataset, self.method = dataset, method
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        sample = self.dataset[index]
+        # All geometry comes from the exact same augmented RGB as the CNN tensor.
+        with torch.no_grad():
             details = t1.bm.boundary_map(sample['rgb'], return_details=True)
-            maps.append(t1.sp.segment_superpixels(details['lab'], details['boundary'][0],
-                                                  boundary_weight=BOUNDARY_WEIGHT[method])['labels'])
-    return {'cnn': cnn, 'labels': labels, 'maps': maps, 'ids': [s['id_code'] for s in samples]}
+            labels = t1.sp.segment_superpixels(details['lab'], details['boundary'][0],
+                                               boundary_weight=BOUNDARY_WEIGHT[self.method])['labels']
+        # NumPy arrays go back through a pipe, so no shared-memory files are needed.
+        return {'index': index, 'cnn': sample['cnn'].numpy(), 'label': sample['label'],
+                'id_code': sample['id_code'], 'map': labels}
+
+
+def assemble(items, device):
+    """The batch the model step uses, from prepared images in batch order."""
+    cnn = torch.stack([torch.from_numpy(s['cnn']) for s in items]).to(device)
+    labels = torch.tensor([s['label'] for s in items], dtype=torch.long, device=device)
+    return {'cnn': cnn, 'labels': labels, 'maps': [s['map'] for s in items], 'ids': [s['id_code'] for s in items]}
+
+
+_FEED = None  # the WorkerFeed of the pass in progress, if any
+
+
+def prepare_microbatch(dataset, indices, method, device):
+    """train_v1.prepare_microbatch with the v2 boundary weight. While worker processes run for this dataset,
+    the batch comes from them; otherwise it is prepared here with the same steps."""
+    if _FEED is not None and _FEED.dataset is dataset:
+        return assemble(_FEED.items(indices, method), device)
+    prepared = PreparedImages(dataset, method)
+    return assemble([prepared[i] for i in indices], device)
 
 
 # train_v1.train_group looks prepare_microbatch up in train_v1's namespace at call time, so this one
 # assignment gives the training updates the v2 weight without editing the v1 file; validation below
 # calls the v2 function directly. The smoke check verifies both.
 t1.prepare_microbatch = prepare_microbatch
+
+
+def microbatches(groups, batch_size):
+    """The microbatches train_v1.train_group forms from each optimizer-update group, in order."""
+    return [list(group[s:s + batch_size]) for group in groups for s in range(0, len(group), batch_size)]
+
+
+def validation_batches(n, batch_size):
+    """The batches evaluate() forms, in order."""
+    return [list(range(s, min(s + batch_size, n))) for s in range(0, n, batch_size)]
+
+
+def keep_items(items):
+    """Collate function: keep the prepared images as a list in batch order."""
+    return items
+
+
+def default_workers():
+    """CPUs this job may use, minus one for the training loop; at most 8."""
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+    return max(0, min(8, cpus - 1))
+
+
+class WorkerFeed:
+    """Worker processes prepare the batches of one pass (a training epoch or a validation pass) in the order the
+    loop asks for them; items() hands them over one batch at a time and checks the order."""
+
+    def __init__(self, dataset, method, batches, workers):
+        self.dataset, self.method, self.batches, self.position = dataset, method, [list(b) for b in batches], 0
+        start = 'fork' if 'fork' in torch.multiprocessing.get_all_start_methods() else None  # Windows: spawn
+        loader = torch.utils.data.DataLoader(
+            PreparedImages(dataset, method), batch_sampler=self.batches, num_workers=workers,
+            collate_fn=keep_items, multiprocessing_context=start, timeout=WORKER_TIMEOUT_SECONDS,
+            generator=torch.Generator().manual_seed(0))  # own generator: the global CPU RNG is not touched
+        self.iterator = iter(loader)
+
+    def items(self, indices, method):
+        require(method == self.method and self.position < len(self.batches) and
+                list(indices) == self.batches[self.position], 'Worker batches are out of order.')
+        expected = self.batches[self.position]
+        items = next(self.iterator); self.position += 1
+        require([s['index'] for s in items] == expected and
+                [s['id_code'] for s in items] == [self.dataset.rows[i]['id_code'] for i in expected],
+                'Worker processes returned other images.')
+        return items
+
+    def close(self):
+        self.iterator = None  # ends the worker processes
+
+
+@contextlib.contextmanager
+def worker_feed(dataset, method, batches, workers):
+    """Run one pass with worker processes (workers > 0) or in this process (workers = 0)."""
+    global _FEED
+    if workers == 0:
+        yield None
+        return
+    require(_FEED is None, 'Only one worker feed may run at a time.')
+    feed = WorkerFeed(dataset, method, batches, workers)
+    _FEED = feed
+    try:
+        yield feed
+        require(feed.position == len(feed.batches), 'Not every prepared batch was used.')
+    finally:
+        _FEED = None
+        feed.close()
+
 
 VERSION = 'training_v2'
 SCHEDULERS = ('cosine', 'plateau')
@@ -103,6 +211,10 @@ SETTINGS.update({
                               'faint (99th percentile 0.17-0.19), so gamma 2 barely changed the superpixels; on '
                               '100 training images gamma 50 gave 94% of the largest edge-adherence gain (gamma 2: '
                               '25%) for a 7.4% loss of shape regularity',
+    'image_preparation': 'v2, 10 Dec 2026: augmentation, boundary map and superpixels in worker processes '
+                         '(--map-workers; default CPUs - 1, at most 8; 0 = in the training process) while the GPU '
+                         'trains; inputs unchanged (augmentation seeded by seed, epoch and image id); the smoke '
+                         'checks worker output against the serial output bit for bit',
     'epochs': 100, 'patience': 15, 'min_loss_delta': 0.0, 'scheduler_name': None,
     'cosine': {'T_max': 'epochs', 'eta_min': 0.0, 'step': 'once after each training epoch'},
     'plateau': {'monitor': 'validation weighted loss', 'mode': 'min', 'factor': 0.1, 'patience': 10,
@@ -215,8 +327,7 @@ def evaluate(model, dataset, weights, batch_size, device, progress=None):
     model.eval(); cm = np.zeros((5, 5), dtype=np.int64); numerator = denominator = 0.
     ids, targets, predictions, logits_all = [], [], [], []
     with torch.no_grad():
-        for start in range(0, len(dataset), batch_size):
-            indices = list(range(start, min(start + batch_size, len(dataset))))
+        for indices in validation_batches(len(dataset), batch_size):
             batch = prepare_microbatch(dataset, indices, model.superpixel_method, device)
             logits = model(batch['cnn'], batch['maps'], segmentation_method=model.superpixel_method)['logits']
             num = F.cross_entropy(logits, batch['labels'], weight=weights, reduction='sum')
@@ -359,7 +470,8 @@ def load_context(root, chosen, cfg, device):
     return project, weights, ids, provenance
 
 
-def find_smoke_run(root, chosen, core_fingerprint):
+def find_smoke_run(root, chosen, core_fingerprint, workers):
+    """Latest smoke PASS with the same core fingerprint; with worker processes it must also have passed the worker check."""
     folder = root / 'environment/data_audit' / VERSION
     if chosen is not None:
         candidates = [chosen if chosen.is_absolute() else root / chosen]
@@ -369,9 +481,11 @@ def find_smoke_run(root, chosen, core_fingerprint):
         summary = path / 'smoke_summary_v2.json'
         if summary.is_file():
             data = json.loads(summary.read_text(encoding='utf-8'))
-            if data.get('status') == 'TECHNICAL_PASS_AWAITING_USER_SUMMARY_REVIEW' and data.get('core_fingerprint') == core_fingerprint:
+            if (data.get('status') == 'TECHNICAL_PASS_AWAITING_USER_SUMMARY_REVIEW' and data.get('core_fingerprint') == core_fingerprint
+                    and (workers == 0 or data.get('checks', {}).get('worker_output_matches_serial') is True)):
                 return path.resolve()
-    raise ValueError('A matching v2 smoke PASS is required for these settings, scheduler, code, data, versions and device. '
+    raise ValueError('A matching v2 smoke PASS is required for these settings, scheduler, code, data, versions and device '
+                     '(and, with worker processes, a smoke that ran with worker processes). '
                      'Run: python v2/train_v2.py --scheduler <same scheduler>')
 
 
@@ -400,9 +514,50 @@ def boundary_weight_check(project, ids, cfg):
             'boundary_slic_maps_differ_from_v1_weight': f'{differs}/{len(ids)}'}
 
 
-def smoke_check(project, weights, ids, provenance, cfg, device, output, progress):
+def same_item(a, b):
+    """Two prepared images are identical: index, label, id, and the CNN tensor and superpixel map bit for bit."""
+    arrays = ((np.asarray(a['cnn']), np.asarray(b['cnn'])), (np.asarray(a['map']), np.asarray(b['map'])))
+    return (a['index'] == b['index'] and a['label'] == b['label'] and a['id_code'] == b['id_code'] and
+            all(x.dtype == y.dtype and x.shape == y.shape and x.tobytes() == y.tobytes() for x, y in arrays))
+
+
+def worker_check(project, ids, cfg, workers):
+    """Worker output equals the serial output bit for bit (CNN tensor, label, id, superpixel map) for both
+    superpixel methods, with augmentation (epochs 0 and 1) and without it (the validation preprocessing).
+    TRAIN images only: the four accepted images and the next 12 of the epoch-0 training order. The workers
+    use 1 CPU thread each, this process up to 4, so this also checks that the thread count does not matter."""
+    if workers == 0:
+        return {'map_workers': 0, 'worker_output_matches_serial': 'not checked: images prepared in this process'}
+    rows = project['rows']['train']; lookup = {r['id_code']: r for r in rows}
+    order = [rows[i]['id_code'] for group in t1.index_groups(len(rows), 4, cfg['seed'], 0) for i in group]
+    chosen = list(ids) + [i for i in order if i not in ids][:12]
+    compared = 0
+    for augmented in (True, False):
+        dataset = d.AptosDataset(project, 'train', seed=cfg['seed'], verify_file_hash=True)
+        dataset.rows = [lookup[i] for i in chosen]  # local dataset view only; project/split CSV unchanged
+        if not augmented:
+            dataset.augment = None  # the validation preprocessing, applied to TRAIN images
+        for epoch in ((0, 1) if augmented else (0,)):
+            dataset.set_epoch(epoch)
+            for method in BOUNDARY_WEIGHT:
+                serial = PreparedImages(dataset, method)
+                batches = validation_batches(len(chosen), cfg['batch_size'])
+                with worker_feed(dataset, method, batches, workers) as feed:
+                    for batch in batches:
+                        for item in feed.items(batch, method):
+                            require(same_item(item, serial[item['index']]),
+                                    f"{item['id_code']} ({method}, epoch {epoch}, augmented {augmented}): "
+                                    'worker output differs from the serial output.')
+                            compared += 1
+    return {'map_workers': workers, 'worker_output_matches_serial': True, 'worker_check_images': len(chosen),
+            'worker_check_items': compared}
+
+
+def smoke_check(project, weights, ids, provenance, cfg, device, output, progress, workers):
     checks = t1.technical_checks(cfg); checks.update(schedule_and_stopping_checks(cfg))
-    checks.update(boundary_weight_check(project, ids, cfg)); results = {}
+    checks.update(boundary_weight_check(project, ids, cfg))
+    progress.reset('SMOKE worker processes vs serial preparation', 1)
+    worker = worker_check(project, ids, cfg, workers); checks.update(worker); results = {}
     lookup = {r['id_code']: r for r in project['rows']['train']}
     for variant in classifier.ABLATIONS:
         t1.seed_runtime(cfg['seed'])
@@ -418,7 +573,8 @@ def smoke_check(project, weights, ids, provenance, cfg, device, output, progress
             dataset.set_epoch(epoch); model.train()
             before = t1.cpu_tree(model.state_dict())
             indices = t1.index_groups(4, 4, cfg['seed'], epoch)[0]
-            stats = t1.train_group(model, optimizer, dataset, indices, weights, cfg, device, progress, audit=True)
+            with worker_feed(dataset, model.superpixel_method, microbatches([indices], cfg['batch_size']), workers):
+                stats = t1.train_group(model, optimizer, dataset, indices, weights, cfg, device, progress, audit=True)
             after = t1.cpu_tree(model.state_dict()); deltas = {}
             for prefix in ('regional.backbone.', 'regional.projection.', 'preparer.', 'encoder.', 'classifier.', 'graph_stage.'):
                 names = [n for n, _ in model.named_parameters() if n.startswith(prefix)]
@@ -488,7 +644,8 @@ def smoke_check(project, weights, ids, provenance, cfg, device, output, progress
                   resumed_second_update=True, input_files_unchanged=True)
     summary = {'status': 'TECHNICAL_PASS_AWAITING_USER_SUMMARY_REVIEW', 'version': VERSION, 'mode': 'smoke',
                'scheduler_name': cfg['scheduler_name'], 'core_fingerprint': provenance['core_fingerprint'],
-               'checks': checks, 'results': results, 'unique_train_images': 4, 'validation_images_read': 0,
+               'checks': checks, 'results': results, 'map_workers': workers,
+               'unique_train_images': worker.get('worker_check_images', len(ids)), 'validation_images_read': 0,
                'test_images_read': 0, 'optimizer_steps_total': 8, 'formal_training_started': False,
                'CUDA_peak_allocated_mib': torch.cuda.max_memory_allocated(device) / 2**20 if device.type == 'cuda' else None,
                'elapsed_seconds': time.perf_counter() - STARTED,
@@ -499,7 +656,7 @@ def smoke_check(project, weights, ids, provenance, cfg, device, output, progress
 
 
 # ---------------------------------------------------------------- formal training
-def fit(project, weights, provenance, cfg, variant, device, output, progress, resume=None):
+def fit(project, weights, provenance, cfg, variant, device, output, progress, workers, resume=None):
     t1.seed_runtime(cfg['seed'])
     signature = fingerprint({'core': provenance['core_fingerprint'], 'variant': variant})
     model = classifier.RegionalDRModel(variant, pretrained=resume is None, seed=cfg['seed']).to(device)
@@ -527,13 +684,16 @@ def fit(project, weights, provenance, cfg, variant, device, output, progress, re
         train.set_epoch(epoch); model.train()
         progress.reset(f'TRAIN {variant} {cfg["scheduler_name"]} epoch {epoch + 1}/{cfg["epochs"]}', len(train))
         numerator = denominator = 0.; started = time.perf_counter(); lrs = [g['lr'] for g in optimizer.param_groups]
-        for indices in t1.index_groups(len(train), 4, cfg['seed'], epoch):
-            step = t1.train_group(model, optimizer, train, indices, weights, cfg, device, progress)
-            numerator += step['numerator']; denominator += step['denominator']; global_step += 1
-            del step
+        groups = t1.index_groups(len(train), 4, cfg['seed'], epoch)
+        with worker_feed(train, model.superpixel_method, microbatches(groups, cfg['batch_size']), workers):
+            for indices in groups:
+                step = t1.train_group(model, optimizer, train, indices, weights, cfg, device, progress)
+                numerator += step['numerator']; denominator += step['denominator']; global_step += 1
+                del step
         step_after_training(scheduler, cfg)
         progress.reset(f'VALIDATION {variant} epoch {epoch + 1}/{cfg["epochs"]}', len(val))
-        metrics, predictions = evaluate(model, val, weights, cfg['batch_size'], device, progress)
+        with worker_feed(val, model.superpixel_method, validation_batches(len(val), cfg['batch_size']), workers):
+            metrics, predictions = evaluate(model, val, weights, cfg['batch_size'], device, progress)
         require(metrics['qwk'] is not None and math.isfinite(metrics['qwk']), 'Undefined/nonfinite validation QWK.')
         best_update, stop = update_selection(state, metrics, epoch + 1, cfg)
         step_after_validation(scheduler, metrics['weighted_loss'], cfg)
@@ -546,7 +706,7 @@ def fit(project, weights, provenance, cfg, variant, device, output, progress, re
                 state[key] = max(value / 2**20, state[key] or 0.)
         row = {'epoch': epoch + 1, 'optimizer_steps': global_step, 'train_weighted_loss': numerator / denominator,
                'validation': metrics, 'lr_used': lrs, 'lr_next': lr_next,
-               'elapsed_seconds': time.perf_counter() - started, 'bad_epochs': state['bad_epochs'],
+               'elapsed_seconds': time.perf_counter() - started, 'map_workers': workers, 'bad_epochs': state['bad_epochs'],
                'best_val_loss_so_far': state['best_val_loss'], 'best_qwk_epoch_so_far': state['best_epoch'],
                'cuda_peak_allocated_mib_so_far': state['cuda_peak_allocated_mib'],
                'cuda_peak_reserved_mib_so_far': state['cuda_peak_reserved_mib']}
@@ -589,7 +749,7 @@ def fit(project, weights, provenance, cfg, variant, device, output, progress, re
                'lowest_loss_checkpoint': state['lowest_loss_checkpoint_file'],
                'CUDA_peak_allocated_mib': state['cuda_peak_allocated_mib'],
                'CUDA_peak_reserved_mib': state['cuda_peak_reserved_mib'],
-               'elapsed_seconds_this_process': time.perf_counter() - STARTED,
+               'map_workers_this_process': workers, 'elapsed_seconds_this_process': time.perf_counter() - STARTED,
                'limitation': 'Validation selects the checkpoint and stops training; test and external evaluation remain separate.'}
     d.write_json(output / 'training_summary_v2.json', summary)
     return summary
@@ -609,6 +769,9 @@ def main():
     parser.add_argument('--epochs', type=int, default=100); parser.add_argument('--patience', type=int, default=15)
     parser.add_argument('--backbone-lr', type=float, default=1e-5); parser.add_argument('--new-lr', type=float, default=1e-4)
     parser.add_argument('--weight-decay', type=float, default=1e-4); parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--map-workers', type=int, default=None,
+                        help='worker processes for augmentation, boundary map and superpixels '
+                             '(default: CPUs - 1, at most 8; 0 = in the training process). Does not change results.')
     parser.add_argument('--synthetic-manifest', type=Path,
                         help='reserved for the synthesis stage (adds synthetic images to TRAIN only); not enabled yet')
     args = parser.parse_args(); output = None
@@ -622,18 +785,22 @@ def main():
                 0 < args.backbone_lr < args.new_lr and args.weight_decay >= 0, 'Need 0 < backbone LR < new LR and decay >= 0.')
         require((args.mode == 'smoke' and args.variant is None and args.resume is None) or
                 (args.mode == 'train' and args.variant is not None), 'Smoke checks all variants; train requires --variant.')
+        workers = default_workers() if args.map_workers is None else args.map_workers
+        require(0 <= workers <= 64, 'Invalid --map-workers (0-64).')
         cfg = {**SETTINGS, 'batch_size': args.batch_size, 'accumulation_steps': 4 // args.batch_size,
                'epochs': args.epochs, 'patience': args.patience, 'backbone_lr': args.backbone_lr,
                'new_lr': args.new_lr, 'weight_decay': args.weight_decay, 'seed': args.seed,
                'scheduler_name': args.scheduler}
         torch.set_num_threads(min(4, torch.get_num_threads())); t1.seed_runtime(cfg['seed'])
+        print(f'Image preparation: {workers} worker process{"es" if workers > 1 else ""}' if workers else
+              'Image preparation: in the training process (no worker processes)', flush=True)
         if device.type == 'cuda':
             torch.cuda.reset_peak_memory_stats(device)
         root = args.root.resolve()
         project, weights, ids, provenance = load_context(root, args.classifier_run, cfg, device)
         resume = None
         if args.mode == 'train':
-            smoke_source = find_smoke_run(root, args.smoke_run, provenance['core_fingerprint'])
+            smoke_source = find_smoke_run(root, args.smoke_run, provenance['core_fingerprint'], workers)
             provenance['upstream_smoke_run'] = str(smoke_source)
             if args.resume is not None:
                 resume = (args.resume if args.resume.is_absolute() else root / args.resume).resolve()
@@ -649,12 +816,13 @@ def main():
             output = root / 'environment/data_audit' / VERSION / ('run_' + datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S') + '_' + uuid4().hex[:6])
             output.mkdir(parents=True, exist_ok=False)
             d.write_json(output / 'training_config_v2.json', {'version': VERSION, 'mode': args.mode, 'variant': args.variant,
-                                                               'scheduler_name': args.scheduler, 'settings': cfg, **provenance})
+                                                               'scheduler_name': args.scheduler, 'settings': cfg,
+                                                               'map_workers_first_process': workers, **provenance})
         with t1.Progress() as progress:
             if args.mode == 'smoke':
-                summary = smoke_check(project, weights, ids, provenance, cfg, device, output, progress)
+                summary = smoke_check(project, weights, ids, provenance, cfg, device, output, progress, workers)
             else:
-                summary = fit(project, weights, provenance, cfg, args.variant, device, output, progress, resume)
+                summary = fit(project, weights, provenance, cfg, args.variant, device, output, progress, workers, resume)
         if args.mode == 'smoke':
             print(f'\nV2 SMOKE CHECK: PASS | scheduler={args.scheduler} (technical checks only; formal training not started)')
             print('Plateau schedule vs reference: PASS | Cosine T_max=epochs: PASS | Early stop on validation loss: PASS | '
@@ -662,6 +830,11 @@ def main():
             print('Weighted accumulation: PASS | All active module updates: PASS | CNN BN train: PASS | Probabilities: PASS')
             print(f"Boundary weight: A1/A3 = {BOUNDARY_WEIGHT['boundary_slic']:g} (v1: 2), A0/A2 = 0 | "
                   f"superpixels match: PASS | differ from v1 maps: {summary['checks']['boundary_slic_maps_differ_from_v1_weight']}")
+            if workers:
+                print(f"Worker processes: {workers} | worker output = serial output, bit for bit: PASS "
+                      f"({summary['checks']['worker_check_items']} items, {summary['checks']['worker_check_images']} TRAIN images)")
+            else:
+                print('Worker processes: 0 (images prepared in the training process; worker check not run)')
             print('Model/optimizer/scheduler/RNG checkpoint restore: PASS | Validation/test images read: 0')
             if device.type == 'cuda':
                 print(f'CUDA peak allocated: {summary["CUDA_peak_allocated_mib"]:.1f} MiB')

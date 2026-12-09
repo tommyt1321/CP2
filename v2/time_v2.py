@@ -8,6 +8,8 @@ Run from the project root, after the v2 smoke has passed on the same machine typ
 What it does:
   * builds the model exactly as train_v2.py does (same settings, seed, 4 CPU threads, cuDNN
     settings, data and code checks through train_v2.load_context);
+  * prepares the images with the same worker processes as train_v2.py (--map-workers, default
+    CPUs - 1, at most 8; 0 = in this process);
   * times real optimizer updates (train_v1.train_group: batch 2 x accumulation 2) on TRAIN
     images of epoch 0, in the training order;
   * times eval-mode forward passes on TRAIN images with the validation preprocessing
@@ -105,10 +107,14 @@ def main():
     parser.add_argument('--warmup', type=int, default=3, help='untimed optimizer updates first')
     parser.add_argument('--updates', type=int, default=30, help='timed optimizer updates (4 images each)')
     parser.add_argument('--eval-batches', type=int, default=50, help='timed eval batches (2 images each)')
+    parser.add_argument('--map-workers', type=int, default=None,
+                        help='worker processes for the image preparation (default: CPUs - 1, at most 8; 0 = none)')
     args = parser.parse_args()
     started = time.perf_counter()
     try:
         require(args.warmup >= 0 and args.updates >= 1 and args.eval_batches >= 1, 'Invalid timing counts.')
+        workers = t2.default_workers() if args.map_workers is None else args.map_workers
+        require(0 <= workers <= 64, 'Invalid --map-workers (0-64).')
         require(args.device != 'cuda' or torch.cuda.is_available(), 'CUDA unavailable.')
         device = torch.device('cuda' if args.device == 'cuda' or (args.device == 'auto' and torch.cuda.is_available()) else 'cpu')
         # Same settings as train_v2.main with its defaults; the schedule does not change the step cost.
@@ -130,32 +136,34 @@ def main():
 
         order = [groups[i % len(groups)] for i in range(args.warmup + args.updates)]
         print(f'Timing {args.variant} on {device.type} | warm-up {args.warmup} | timed updates {args.updates} | '
-              f'eval batches {args.eval_batches}', flush=True)
+              f'eval batches {args.eval_batches} | worker processes {workers}', flush=True)
         model.train()
-        for indices in order[:args.warmup]:
-            t1.train_group(model, optimizer, train, indices, weights, cfg, device)
-        sync()
-        if device.type == 'cuda':
-            torch.cuda.reset_peak_memory_stats(device)
-        sampler = GpuSampler().start()
-        update_seconds = []
-        for k, indices in enumerate(order[args.warmup:], 1):
-            sync(); t0 = time.perf_counter()
-            t1.train_group(model, optimizer, train, indices, weights, cfg, device)
-            sync(); update_seconds.append(time.perf_counter() - t0)
-            if k % 10 == 0 or k == args.updates:
-                print(f'  update {k}/{args.updates}: mean {np.mean(update_seconds):.2f} s', flush=True)
-        gpu_train = describe(sampler.stop())
+        # One worker pass covers the warm-up and the timed updates, as in a training epoch.
+        with t2.worker_feed(train, model.superpixel_method, t2.microbatches(order, cfg['batch_size']), workers):
+            for indices in order[:args.warmup]:
+                t1.train_group(model, optimizer, train, indices, weights, cfg, device)
+            sync()
+            if device.type == 'cuda':
+                torch.cuda.reset_peak_memory_stats(device)
+            sampler = GpuSampler().start()
+            update_seconds = []
+            for k, indices in enumerate(order[args.warmup:], 1):
+                sync(); t0 = time.perf_counter()
+                t1.train_group(model, optimizer, train, indices, weights, cfg, device)
+                sync(); update_seconds.append(time.perf_counter() - t0)
+                if k % 10 == 0 or k == args.updates:
+                    print(f'  update {k}/{args.updates}: mean {np.mean(update_seconds):.2f} s', flush=True)
+            gpu_train = describe(sampler.stop())
 
         # Validation stand-in: TRAIN images through the validation preprocessing (no augmentation).
         eval_set = d.AptosDataset(project, 'train', seed=cfg['seed'], verify_file_hash=True)
         eval_set.augment = None
         pairs = [list(range(i, min(i + 2, len(eval_set)))) for i in range(0, len(eval_set), 2)]
+        eval_order = [pairs[b % len(pairs)] for b in range(args.eval_batches)]
         model.eval(); eval_seconds = []; eval_images = 0
         sampler = GpuSampler().start()
-        with torch.no_grad():
-            for b in range(args.eval_batches):
-                indices = pairs[b % len(pairs)]
+        with torch.no_grad(), t2.worker_feed(eval_set, model.superpixel_method, eval_order, workers):
+            for indices in eval_order:
                 sync(); t0 = time.perf_counter()
                 batch = t1.prepare_microbatch(eval_set, indices, model.superpixel_method, device)
                 logits = model(batch['cnn'], batch['maps'], segmentation_method=model.superpixel_method)['logits']
@@ -177,7 +185,7 @@ def main():
             'device': device.type, 'gpu': torch.cuda.get_device_name(device) if device.type == 'cuda' else None,
             'cpu_count': os.cpu_count(),
             'cpus_allowed': len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None,
-            'torch_threads': torch.get_num_threads(), 'versions': provenance['core']['versions'],
+            'torch_threads': torch.get_num_threads(), 'map_workers': workers, 'versions': provenance['core']['versions'],
             'core_fingerprint': provenance['core_fingerprint'],
             'warmup_updates': args.warmup, 'timed_updates': args.updates,
             'update_seconds': update_seconds, 'update_seconds_mean': float(np.mean(update_seconds)),
@@ -205,7 +213,7 @@ def main():
 
         util = gpu_train.get('utilisation_mean_pct')
         print(f"\nV2 TIMING | {args.variant} | partition {summary['slurm_partition'] or '-'} | {summary['gpu'] or device.type} | "
-              f"CPUs {summary['cpus_allowed']} (torch threads {summary['torch_threads']})")
+              f"CPUs {summary['cpus_allowed']} (torch threads {summary['torch_threads']}) | worker processes {workers}")
         print(f"Training: {args.updates} timed updates, mean {summary['update_seconds_mean']:.2f} s "
               f"(median {summary['update_seconds_median']:.2f} s) x {updates_per_epoch} updates = {train_h:.3f} h per epoch")
         print(f"Validation estimate: {summary['eval_seconds_per_image']:.3f} s per image x {n_validation} images = {validation_h:.3f} h")
