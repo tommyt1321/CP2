@@ -16,10 +16,15 @@ images are read only by the grade check, to confirm that it reproduces the class
 | `preview_lora.py` | SACF (inside `train_lora.sbatch`). Preview images for step 0 and every checkpoint, with a copy check. |
 | `grade_check_generate.py` | SACF (inside `grade_check.sbatch`). Images from chosen checkpoints of every grade LoRA, the same seeds for all, with the copy check. |
 | `grade_check_classify.py` | SACF (inside `grade_check.sbatch`). The Exp 1 classifiers grade those images, after reproducing their saved validation logits. |
+| `vae_check.py` | SACF (inside `diagnose.sbatch`). Every validation image resampled to 512, and the same image encoded and decoded by the SD 1.5 autoencoder. |
+| `vae_check_grade.py` | SACF (inside `diagnose.sbatch`). The Exp 1 classifiers grade both versions; recall per grade with McNemar's test and a bootstrap interval. |
+| `guidance_compare.py` | SACF (inside `diagnose.sbatch`). The same checkpoint and seeds at two guidance scales, compared image by image. |
+| `diagnose_sheet.py` | SACF (inside `diagnose.sbatch`). Two contact sheets (JPG) for a visual check. |
 | `requirements_sd.txt` | Package versions of `~/envs/sd`. |
 | `hpc/setup_sd.sbatch` | SACF CPU job, once: environment, weights, unpacking and checking the 512 images. |
 | `hpc/train_lora.sbatch` | SACF GPU job: one LoRA for one grade, then the previews. |
 | `hpc/grade_check.sbatch` | SACF GPU job: the grade check (generation, then grading). |
+| `hpc/diagnose.sbatch` | SACF GPU job: the diagnosis after the grade check (autoencoder check, higher guidance, contact sheets). |
 | `third_party/` | `train_dreambooth_lora.py` from diffusers v0.43.0, unchanged (Apache-2.0; `NOTICE.md` gives source and SHA-256). |
 
 ## Settings (in `hpc/train_lora.sbatch`)
@@ -112,6 +117,21 @@ Outputs in `environment/synthesis_v2/grade_check/check_<job>/`: `g<grade>_s<step
 `generate_summary.json`, `predictions.csv` (one row per image and grader: predicted grade and the five
 probabilities), `grade_check_summary.json`, `gpu_usage.csv`.
 
+## Diagnosis after the grade check (in `hpc/diagnose.sbatch`, added 11 Dec 2026)
+
+The grade check (job 9394) gave FAIL for grades 1 and 3 and WEAK for grades 2 and 4, and most images were graded 0.
+The diagnosis has two independent parts:
+
+| Part | What | Reading (fixed 11 Dec 2026, before the run) |
+|---|---|---|
+| Autoencoder | all 527 validation images: 384 → 512 (LANCZOS) = "resampled"; the same image encoded (mean of the latent) and decoded by the SD 1.5 autoencoder = "vae" (encoder float32, decoder float16 as in generation, one image per call); both graded like the synthetic images | a grade LOSES its signs in the autoencoder if the ensemble's recall on "vae" is lower than on "resampled" with McNemar's exact p < 0.05; then no LoRA can make that grade recognisable and retraining it is not worth the cost |
+| Guidance | all four LoRAs at checkpoint 1000, seeds 1000–1099, guidance 15 (first argument) instead of 7.5; graded with the unchanged grade-check scripts and rule; compared seed by seed with job 9394 | the step fixed for WEAK grades on 10 Dec: a grade that reaches PASS uses the higher scale; a WEAK grade can only be used with the per-image filter |
+
+Command: `sbatch ~/CP2/v2/synthesis/hpc/diagnose.sbatch` (or `... diagnose.sbatch 12.5` for another scale).
+Outputs in `environment/synthesis_v2/diagnose/diag_<job>/`: `vae/` (images, `vae_images.csv`, `vae_predictions.csv`,
+`vae_grade_summary.json`), `guidance_<scale>/` (as a grade-check folder, plus `guidance_compare.json`),
+`sheet_vae.jpg` and `sheet_guidance.jpg` (small, to download for a visual check), `gpu_usage.csv`.
+
 ## Outputs (all under `environment/`, which git ignores)
 
 | Path | Content |
@@ -121,6 +141,7 @@ probabilities), `grade_check_summary.json`, `gpu_usage.csv`.
 | `environment/synthesis_v2/lora_data/` | links to the images: `class_all/` and `grade_<g>/` |
 | `environment/synthesis_v2/lora_runs/grade<g>_<UTC time>/` | `run_settings.json`, `checkpoint-<step>/` (LoRA weights + optimizer state), `pytorch_lora_weights.safetensors` (last step), `gpu_usage.csv`, `logs/` (TensorBoard), `previews/` |
 | `environment/synthesis_v2/grade_check/check_<job>/` | the grade check (step 8) |
+| `environment/synthesis_v2/diagnose/diag_<job>/` | the diagnosis after the grade check |
 | `~/models/` | the SD 1.5 files, `sd15_lora_base/` and the download record with SHA-256 |
 
 Storage on SACF: about 4.3 GB weights, 1–2 GB environment, 0.65 GB images (plus the tar until it is deleted
@@ -158,3 +179,11 @@ and about 0.2 GB of previews. The setup job prints the free space.
   missing checkpoint, a folder that already holds images, a folder that is already graded.
 - Not tested here: the GPU and the real classifiers and LoRAs — the first SACF run does that (its reproduction
   check compares with the real validation files).
+- Diagnosis (11 Dec 2026, CPU): `hpc/diagnose.sbatch` end to end on the tiny model (4 local validation images,
+  400 × 400, two LoRA runs at checkpoint 2, 3 seeds, guidance 15, the graded test folder as reference). The resampled
+  images equal an independent LANCZOS resize byte for byte, and the decoded images and the PSNR equal an independent
+  encode–decode. With designed classifier outputs (the decoded grade 1 and 4 images graded 0) the recalls, losses,
+  McNemar counts and readings came out as designed; the bootstrap interval equals an independent implementation.
+  The guidance comparison and both contact sheets ran. One finding: on the CPU the tiny random model gave visibly
+  different decoded images for the same values in another memory layout, so the script makes the input contiguous
+  and encodes one image per call; on the real model such differences are expected at rounding level only.
