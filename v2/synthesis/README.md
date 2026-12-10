@@ -1,9 +1,11 @@
 # v2 synthesis — LoRA fine-tuning of Stable Diffusion 1.5 (CP2)
 
 This folder makes 512 × 512 copies of the training images, sets up a Stable Diffusion environment and the
-SD 1.5 weights on SACF, trains one LoRA per grade (1–4) and draws preview images for every checkpoint.
-Generating the synthetic images, filtering them and adding them to the classifier come later.
-The v1 files and the classifier code (`v2/train_v2.py`) are not touched; validation and test images are never read.
+SD 1.5 weights on SACF, trains one LoRA per grade (1–4), draws preview images for every checkpoint and runs the
+grade check (do classifiers trained on real images recognise each LoRA's images as its grade, and at which
+checkpoint?). Generating the synthetic training images, filtering them and adding them to the classifier come later.
+The v1 files and the classifier code (`v2/train_v2.py`) are not touched. Test images are never read; validation
+images are read only by the grade check, to confirm that it reproduces the classifiers' saved validation logits.
 
 ## Files
 
@@ -12,9 +14,12 @@ The v1 files and the classifier code (`v2/train_v2.py`) are not touched; validat
 | `prepare_512.py` | Laptop. The 2,453 training images at 512 × 512 with the v1 crop/pad rule; checks every image against its v1 384 image. |
 | `download_sd15.py` | SACF (inside `setup_sd.sbatch`). SD 1.5 at a fixed commit, file hashes, and a model folder without the safety checker. |
 | `preview_lora.py` | SACF (inside `train_lora.sbatch`). Preview images for step 0 and every checkpoint, with a copy check. |
+| `grade_check_generate.py` | SACF (inside `grade_check.sbatch`). Images from chosen checkpoints of every grade LoRA, the same seeds for all, with the copy check. |
+| `grade_check_classify.py` | SACF (inside `grade_check.sbatch`). The Exp 1 classifiers grade those images, after reproducing their saved validation logits. |
 | `requirements_sd.txt` | Package versions of `~/envs/sd`. |
 | `hpc/setup_sd.sbatch` | SACF CPU job, once: environment, weights, unpacking and checking the 512 images. |
 | `hpc/train_lora.sbatch` | SACF GPU job: one LoRA for one grade, then the previews. |
+| `hpc/grade_check.sbatch` | SACF GPU job: the grade check (generation, then grading). |
 | `third_party/` | `train_dreambooth_lora.py` from diffusers v0.43.0, unchanged (Apache-2.0; `NOTICE.md` gives source and SHA-256). |
 
 ## Settings (in `hpc/train_lora.sbatch`)
@@ -73,9 +78,39 @@ only extra training data for a research classifier.
    ```
    A run that stops early continues from its last checkpoint:
    `sbatch --job-name=lora-g2 ~/CP2/v2/synthesis/hpc/train_lora.sbatch 2 6000 500 environment/synthesis_v2/lora_runs/<run>`.
-7. For each grade choose a checkpoint from `previews/overview.jpg`, the `grid_step_*.jpg` files and
-   `previews/preview_summary.json`: the latest checkpoint whose previews look like fundus photographs of that
-   grade and none of whose previews is flagged as a possible copy.
+7. Look at `previews/overview.jpg`, the `grid_step_*.jpg` files and `previews/preview_summary.json` of every
+   run. The four runs of 10 Dec 2026: framing artifacts at step 500, realistic and varied fundus images at
+   1000–1500, and from about 2500 the images of a grade collapse towards one style; no preview was flagged as a
+   possible copy. Checkpoints 1000, 1500 and 2000 go to the grade check.
+8. Grade check (about 1 h on the L4 with 100 images per grade and checkpoint, an estimate from the preview speed
+   of about 2.2 s per image):
+   ```bash
+   sbatch ~/CP2/v2/synthesis/hpc/grade_check.sbatch
+   ```
+   The log (`~/CP2/environment/hpc_logs/cp2-gradecheck_<job>.out`) ends with `GRADE CHECK DONE`. It holds the
+   whole result: per grade and checkpoint the agreement, the control and the tests, then each classifier
+   separately, then the copy check. If the grading part stops, the images are kept and only the grading runs again:
+   `sbatch ~/CP2/v2/synthesis/hpc/grade_check.sbatch grade environment/synthesis_v2/grade_check/check_<job>`.
+
+## Grade check (in `hpc/grade_check.sbatch`)
+
+| Setting | Value | Short reason |
+|---|---|---|
+| LoRA runs | `grade1_20261210_065336`, `grade2_20261210_073223`, `grade3_20261210_080826`, `grade4_20261210_084427` | the four runs of 10 Dec 2026 |
+| Checkpoints | 1000, 1500, 2000 | the range the previews left (step 7) |
+| Images | 100 per grade and checkpoint (first argument), seeds 1000–1099 | the same seeds everywhere, so every comparison is paired; the previews used seeds 0–7 |
+| Sampling | each run's instance prompt, 30 steps, guidance 7.5, 512 × 512, the model's own scheduler | the preview settings |
+| Classifiers | the four Exp 1 runs (A0 `run_20261209_174545_c44a43`, A1 `run_20261209_174545_5d4ac2`, A2 `run_20261209_174542_e91431`, A3 `run_20261209_174545_aae753`) at their kept checkpoints, and their ensemble (mean of the four softmax probabilities) | trained on real training images only; one classifier's own bias (e.g. towards grade 3) is shown by the per-classifier results |
+| Image preparation | 512 → 384 with Pillow LANCZOS, then the validation preparation of `train_v2.py` (no augmentation, boundary map and superpixels with the v2 boundary weight), batches of 2 | what the classifier sees; the resize planned for synthetic training images |
+| Reproduction check | the first 4 validation images through the same path; logits within 1e-3 of the saved `validation_epoch_XXXX.npz` | grading stops if the classifiers are not reproduced |
+| Measures | agreement (share of a grade's images predicted as that grade), control (share of the other grades' images predicted as that grade), ratio to the classifier's real validation recall, QWK between LoRA grade and predicted grade (grades weighted equally) with the same QWK on real validation images as reference | the real numbers come from the saved validation files (no rerun) |
+| Tests (ensemble) | agreement > control: Fisher's exact test, one-sided; agreement vs the real recall: Fisher's exact test, two-sided; checkpoints of one grade: McNemar's exact test on the paired seeds | exact tests, no approximation for 100 images |
+| Decision (fixed 10 Dec 2026, before any result; α 0.05) | PASS: agreement above control and not significantly below the real recall; WEAK: above control but significantly below the real recall; FAIL: not above control; HIGH (flag): significantly above the real recall. Checkpoint per grade: among PASS checkpoints (else WEAK) the highest agreement, or the earliest checkpoint not significantly different from it | a classifier trained on real images should recognise good generated images about as often as real validation images; much more often points to copied training images (Shmelkov et al., 2018, GAN-test); earlier checkpoints gave more varied previews |
+
+Outputs in `environment/synthesis_v2/grade_check/check_<job>/`: `g<grade>_s<step>/seed_<seed>.png`, `generated.csv`
+(one row per image: prompt, seed, LoRA file hash, nearest training image and its cosine similarity),
+`generate_summary.json`, `predictions.csv` (one row per image and grader: predicted grade and the five
+probabilities), `grade_check_summary.json`, `gpu_usage.csv`.
 
 ## Outputs (all under `environment/`, which git ignores)
 
@@ -85,6 +120,7 @@ only extra training data for a research classifier.
 | `environment/synthesis_v2/sd_env_packages.txt`, `cp2_env_*_setup.txt` | package lists from the setup job |
 | `environment/synthesis_v2/lora_data/` | links to the images: `class_all/` and `grade_<g>/` |
 | `environment/synthesis_v2/lora_runs/grade<g>_<UTC time>/` | `run_settings.json`, `checkpoint-<step>/` (LoRA weights + optimizer state), `pytorch_lora_weights.safetensors` (last step), `gpu_usage.csv`, `logs/` (TensorBoard), `previews/` |
+| `environment/synthesis_v2/grade_check/check_<job>/` | the grade check (step 8) |
 | `~/models/` | the SD 1.5 files, `sd15_lora_base/` and the download record with SHA-256 |
 
 Storage on SACF: about 4.3 GB weights, 1–2 GB environment, 0.65 GB images (plus the tar until it is deleted
@@ -108,3 +144,17 @@ and about 0.2 GB of previews. The setup job prints the free space.
   reload, previews for steps 0/2/4 with the copy check; loading a checkpoint changes the previews and unloading
   restores the base model exactly; a run continued from `checkpoint-4` to 6 steps.
 - Not tested here: the real SD 1.5 weights, the GPU, float16 and the download — the check job (step 5) does that.
+- Grade check (10 Dec 2026, CPU): `hpc/grade_check.sbatch` end to end on the tiny model (two LoRA runs as grades 2
+  and 3, checkpoints 2 and 4, 3 seeds, 400 × 400 images so that the resize to 384 runs, 2 sampling steps) with four
+  untrained A0–A3 classifiers whose validation files were written by `train_v2.evaluate` on the 4 local validation
+  images: the reproduction check gave the saved logits exactly; a single-image path written separately (resize,
+  boundary map, superpixels, model) gave the graded logits within 2e-5; grading only on the same images gave the
+  same predictions; agreement, control, counts and QWK recomputed from `predictions.csv` matched, the measures
+  matched scikit-learn on 500 random cases, and the two exact tests matched SciPy on 3,000 random tables and all
+  discordant counts below 60; the two-sided test matched SciPy on 4,000 random tables. The decision: fixed cases
+  for PASS/WEAK/FAIL and the checkpoint choice, and the whole grading step with designed predictions of known
+  outcome (all four outcomes and the earlier-checkpoint choice). Each failure case stopped the job without a summary: a logit changed by 0.01, a wrong
+  boundary weight, classifiers validated on other images, an unfinished run, a variant twice, a grade twice, a
+  missing checkpoint, a folder that already holds images, a folder that is already graded.
+- Not tested here: the GPU and the real classifiers and LoRAs — the first SACF run does that (its reproduction
+  check compares with the real validation files).
