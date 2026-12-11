@@ -19,10 +19,12 @@ images are read only by the grade check, to confirm that it reproduces the class
 | `vae_check.py` | SACF (inside `diagnose.sbatch`). Every validation image resampled to 512, and the same image encoded and decoded by the SD 1.5 autoencoder. |
 | `vae_check_grade.py` | SACF (inside `diagnose.sbatch`). The Exp 1 classifiers grade both versions; recall per grade with McNemar's test and a bootstrap interval. |
 | `guidance_compare.py` | SACF (inside `diagnose.sbatch`). The same checkpoint and seeds at two guidance scales, compared image by image. |
+| `check_compare.py` | SACF (inside `grade_check.sbatch` with `--compare-with`). Two graded checks compared image by image on the same seeds and checkpoints. |
 | `diagnose_sheet.py` | SACF (inside `diagnose.sbatch`). Two contact sheets (JPG) for a visual check. |
 | `requirements_sd.txt` | Package versions of `~/envs/sd`. |
 | `hpc/setup_sd.sbatch` | SACF CPU job, once: environment, weights, unpacking and checking the 512 images. |
-| `hpc/train_lora.sbatch` | SACF GPU job: one LoRA for one grade, then the previews. |
+| `hpc/train_lora.sbatch` | SACF GPU job: one LoRA for one grade, then the previews; `--prior-weight W` sets another prior-loss weight. |
+| `hpc/retrain_prior.sh` | Login node (submits only): the four grade LoRAs with another prior-loss weight, then the grade check after all four. |
 | `hpc/grade_check.sbatch` | SACF GPU job: the grade check (generation, then grading). |
 | `hpc/diagnose.sbatch` | SACF GPU job: the diagnosis after the grade check (autoencoder check, higher guidance, contact sheets). |
 | `third_party/` | `train_dreambooth_lora.py` from diffusers v0.43.0, unchanged (Apache-2.0; `NOTICE.md` gives source and SHA-256). |
@@ -36,7 +38,7 @@ images are read only by the grade check, to confirm that it reproduces the class
 | Instance images | that grade's training images (236 / 646 / 124 / 190) | one LoRA per grade |
 | Instance prompt | `A color fundus image in {mild DR / moderate DR / severe DR / proliferative DR} stage.` | differs from the class prompt only in the stage phrase |
 | Class images and prompt | all 2,453 training images, `A color fundus image.` | the common fundus look is learned from all real images, not only the grade's few |
-| Prior-loss weight | 1.0 | real images and grade images count equally |
+| Prior-loss weight | 1.0 (10 Dec runs); 0.1 for the retraining of 11 Dec (section below) | real images and grade images count equally |
 | LoRA rank | 8 (1.59 M parameters, 0.19% of the UNet) | a new image domain needs more than the default 4; still small |
 | Learning rate | 1e-4, constant, no warm-up | the diffusers LoRA example for SD 1.5 at batch 1 |
 | Batch | 1 instance + 1 class image per step | as in that example |
@@ -132,6 +134,25 @@ Outputs in `environment/synthesis_v2/diagnose/diag_<job>/`: `vae/` (images, `vae
 `vae_grade_summary.json`), `guidance_<scale>/` (as a grade-check folder, plus `guidance_compare.json`),
 `sheet_vae.jpg` and `sheet_guidance.jpg` (small, to download for a visual check), `gpu_usage.csv`.
 
+## Retraining with prior-loss weight 0.1 (added 11 Dec 2026)
+
+Why: with weight 1.0 the grade check gave FAIL for grades 1 and 3 and WEAK for grades 2 and 4, most images were
+graded 0, and the share graded 0 grew with training steps. The diagnosis showed that the SD 1.5 autoencoder keeps
+what the classifiers use to recognise every grade, so the failure lies in what the LoRAs learned. With weight 1.0 the
+class images (all 2,453 training images, 51% grade 0) carry half of every update; weight 0.1 (Zhang et al., 2025)
+lets the grade's own images dominate. Only this setting changes. The step cap is 3,000 instead of 6,000 (the
+previews at weight 1.0 collapsed to one style from about step 2,500), which does not change the checkpoints up to
+3,000 (constant learning rate, no warm-up).
+
+Command (login node; it only submits jobs): `bash ~/CP2/v2/synthesis/hpc/retrain_prior.sh` (weight 0.1, 3,000 steps).
+It submits the four LoRA jobs (`train_lora.sbatch --prior-weight 0.1 <grade> 3000`; run folders
+`grade<g>_prior0.1_<UTC time>`) and the grade check with `--lora-prior 0.1 --compare-with
+environment/synthesis_v2/grade_check/check_9394`, which waits until all four LoRA jobs have ended successfully. The
+grade check is unchanged otherwise (checkpoints 1000, 1500 and 2000, seeds 1000–1099, guidance 7.5, the rule of 10
+Dec), so each grade and checkpoint differs from job 9394 only in the prior-loss weight, and `check_compare.py`
+compares them image by image (McNemar's exact test). If a LoRA job fails, the grade check stays pending: cancel it
+with `scancel <job>`.
+
 ## Outputs (all under `environment/`, which git ignores)
 
 | Path | Content |
@@ -187,3 +208,16 @@ and about 0.2 GB of previews. The setup job prints the free space.
   The guidance comparison and both contact sheets ran. One finding: on the CPU the tiny random model gave visibly
   different decoded images for the same values in another memory layout, so the script makes the input contiguous
   and encodes one image per call; on the real model such differences are expected at rounding level only.
+- Retraining option (11 Dec 2026, CPU): `hpc/train_lora.sbatch` on the tiny model with `--prior-weight 0.1`: run
+  folder `grade2_prior0.1_<time>`, `run_settings.json` records 0.1, training, checkpoints and previews as before.
+  Without the option and with `--prior-weight 1.0` the LoRA weights were identical bit for bit (checkpoints 2 and 4
+  and the final weights) and weight 0.1 gave different weights, so the option reaches the training and changes
+  nothing else. Caps of 4 and 6 steps gave identical checkpoints 2 and 4; a run continued from 4 to 6 steps equalled
+  a fresh 6-step run; continuing a 0.1 run with weight 1.0 was refused; a missing, zero or non-numeric weight
+  stopped the job. `hpc/grade_check.sbatch 3 --lora-prior 0.1 --compare-with <check>` (two grades) chose the most
+  recently finished 0.1 run per grade, skipping an older run and an unfinished one, then generated, graded and
+  compared; a weight without runs, a missing comparison folder, a missing value and an unknown option each stopped
+  it, and the old form without options still works. `check_compare.py` on designed predictions (3 checkpoints x 4
+  grades x 100 seeds) matched an independent computation (McNemar p within 4.4e-16 of SciPy). `hpc/retrain_prior.sh`
+  with a stand-in `sbatch`: four LoRA jobs, then the grade check with `afterok` on all four; a wrong weight, fewer
+  than 2,000 steps, a missing reference and a failed submission each stopped it.

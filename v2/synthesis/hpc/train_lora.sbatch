@@ -10,13 +10,24 @@
 # CP2 synthesis on SACF: one LoRA for one grade (diffusers DreamBooth LoRA script, SD 1.5), then preview images
 # for step 0 and every checkpoint (v2/synthesis/preview_lora.py). Needs hpc/setup_sd.sbatch to have passed.
 #
-# usage: sbatch [--job-name=NAME] train_lora.sbatch <grade 1-4> [max steps, default 6000] [checkpoint every, default 500] [run folder to continue]
+# usage: sbatch [--job-name=NAME] train_lora.sbatch [--prior-weight W] <grade 1-4> [max steps, default 6000] [checkpoint every, default 500] [run folder to continue]
 #   check job first (grade 3, 200 steps):  sbatch --job-name=lora-check ~/CP2/v2/synthesis/hpc/train_lora.sbatch 3 200 100
 #   full runs:                             sbatch --job-name=lora-g1 ~/CP2/v2/synthesis/hpc/train_lora.sbatch 1
 #   continue a run that was cut:           sbatch --job-name=lora-g2 ~/CP2/v2/synthesis/hpc/train_lora.sbatch 2 6000 500 environment/synthesis_v2/lora_runs/<run>
+#   another prior-loss weight (11 Dec):    sbatch --job-name=lora-g1-p0.1 ~/CP2/v2/synthesis/hpc/train_lora.sbatch --prior-weight 0.1 1 3000
+#     (run folder grade<g>_prior<W>_<UTC time>; hpc/retrain_prior.sh submits all four grades and the grade check)
 # The settings are listed in v2/synthesis/README.md; every value is one variable below.
 set -uo pipefail
-USAGE="usage: sbatch train_lora.sbatch <grade 1-4> [max steps] [checkpoint every] [run folder to continue]"
+USAGE="usage: sbatch train_lora.sbatch [--prior-weight W] <grade 1-4> [max steps] [checkpoint every] [run folder to continue]"
+# prior-loss weight: 1.0 (DreamBooth's lambda, the 10 Dec runs) unless given; the run folder name then carries it
+PRIOR_WEIGHT=1.0; TAG=""
+if [ "${1:-}" = "--prior-weight" ]; then
+  [ $# -ge 2 ] || { echo "$USAGE"; exit 1; }
+  PRIOR_WEIGHT="$2"; shift 2
+  [[ "$PRIOR_WEIGHT" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v w="$PRIOR_WEIGHT" 'BEGIN{exit !(w > 0)}' \
+    || { echo "LORA JOB STOPPED | the prior-loss weight must be a number above 0: $PRIOR_WEIGHT"; exit 1; }
+  TAG="_prior$PRIOR_WEIGHT"
+fi
 GRADE="${1:?$USAGE}"
 STEPS="${2:-6000}"
 EVERY="${3:-500}"
@@ -28,7 +39,7 @@ HERE="$PROJECT/v2/synthesis"
 DATA="$PROJECT/environment/synthesis_v2"
 MANIFEST="$DATA/images_512_manifest.csv"
 # settings (README.md); resolution, precision and preview device can be overridden for tests on small models
-RANK=8; LR=1e-4; PRIOR_WEIGHT=1.0; SEED=42
+RANK=8; LR=1e-4; SEED=42
 RESOLUTION="${LORA_RESOLUTION:-512}"; PRECISION="${LORA_PRECISION:-fp16}"; PREVIEW_DEVICE="${PREVIEW_DEVICE:-cuda}"
 case "$GRADE" in
   1) STAGE="mild DR" ;; 2) STAGE="moderate DR" ;; 3) STAGE="severe DR" ;; 4) STAGE="proliferative DR" ;;
@@ -38,7 +49,7 @@ PROMPT="A color fundus image in $STAGE stage."
 CLASS_PROMPT="A color fundus image."
 stop() { echo "LORA JOB STOPPED | $*"; exit 1; }
 
-echo "Node $(hostname) | partition ${SLURM_JOB_PARTITION:-none} | job ${SLURM_JOB_ID:-none} | grade $GRADE | $STEPS steps, checkpoint every $EVERY | $(date)"
+echo "Node $(hostname) | partition ${SLURM_JOB_PARTITION:-none} | job ${SLURM_JOB_ID:-none} | grade $GRADE | $STEPS steps, checkpoint every $EVERY | prior-loss weight $PRIOR_WEIGHT | $(date)"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>&1 || echo "nvidia-smi not available"
 [ -x "$SD_ENV/bin/python" ] || stop "environment not found: $SD_ENV (run hpc/setup_sd.sbatch first)"
 [ -f "$MODEL/model_index.json" ] || stop "model folder not found: $MODEL (run hpc/setup_sd.sbatch first)"
@@ -75,9 +86,13 @@ N_INST=$(ls "$DATA/lora_data/grade_$GRADE" | wc -l)
 if [ -n "$CONTINUE" ]; then
   RUN="$PROJECT/$CONTINUE"
   [ -f "$RUN/run_settings.json" ] || stop "no run_settings.json in $RUN"
+  STORED=$("$SD_ENV/bin/python" -c "import json, sys; print(json.load(open(sys.argv[1]))['prior_loss_weight'])" "$RUN/run_settings.json") \
+    || stop "cannot read the prior-loss weight of $RUN"
+  awk -v a="$STORED" -v b="$PRIOR_WEIGHT" 'BEGIN{exit !(a + 0 == b + 0)}' \
+    || stop "$RUN was trained with prior-loss weight $STORED; continue it with --prior-weight $STORED"
   RESUME=(--resume_from_checkpoint latest)
 else
-  RUN="$DATA/lora_runs/grade${GRADE}_$(date -u +%Y%m%d_%H%M%S)"
+  RUN="$DATA/lora_runs/grade${GRADE}${TAG}_$(date -u +%Y%m%d_%H%M%S)"
   mkdir -p "$RUN"
   RESUME=()
 fi
