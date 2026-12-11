@@ -20,11 +20,14 @@ images are read only by the grade check, to confirm that it reproduces the class
 | `vae_check_grade.py` | SACF (inside `diagnose.sbatch`). The Exp 1 classifiers grade both versions; recall per grade with McNemar's test and a bootstrap interval. |
 | `guidance_compare.py` | SACF (inside `diagnose.sbatch`). The same checkpoint and seeds at two guidance scales, compared image by image. |
 | `check_compare.py` | SACF (inside `grade_check.sbatch` with `--compare-with`). Two graded checks compared image by image on the same seeds and checkpoints. |
+| `final_filter.py` | SACF (inside `hpc/final_filter.sbatch`). Grades and filters the generated pools and writes the Exp 2 manifests. |
 | `check_sheet.py` | SACF (inside `hpc/check_sheet.sbatch`). Contact sheets of a graded check, grouped by the predicted grade, with real images of the grade. |
 | `diagnose_sheet.py` | SACF (inside `diagnose.sbatch`). Two contact sheets (JPG) for a visual check. |
 | `requirements_sd.txt` | Package versions of `~/envs/sd`. |
 | `hpc/setup_sd.sbatch` | SACF CPU job, once: environment, weights, unpacking and checking the 512 images. |
 | `hpc/train_lora.sbatch` | SACF GPU job: one LoRA for one grade, then the previews; `--prior-weight W` sets another prior-loss weight. |
+| `hpc/final_generate.sbatch` | SACF GPU job (any 1-GPU L4 partition, 6 h): a pool of images from one grade LoRA at one checkpoint, seeds from 10000. |
+| `hpc/final_filter.sbatch` | SACF GPU job (8c or 4c L4, 2 h): `final_filter.py` on the pools; writes the manifests. |
 | `hpc/check_sheet.sbatch` | SACF CPU job (15 min): the contact sheets of `check_sheet.py` for a graded check (default: job 9426). |
 | `hpc/retrain_prior.sh` | Login node (submits only): the four grade LoRAs with another prior-loss weight, then the grade check after all four. |
 | `hpc/grade_check.sbatch` | SACF GPU job: the grade check (generation, then grading). |
@@ -155,6 +158,22 @@ Dec), so each grade and checkpoint differs from job 9394 only in the prior-loss 
 compares them image by image (McNemar's exact test). If a LoRA job fails, the grade check stays pending: cancel it
 with `scancel <job>`.
 
+## Exp 2 training images (added 11 Dec 2026)
+
+Chosen by the grade-check rule on job 9426 (prior-loss weight 0.1): grade 3 at checkpoint 1000 (WEAK, so only with the
+per-image filter) and grade 4 at checkpoint 1500 (PASS); grade 1 failed every check and is not generated this way.
+1. One pool per grade: `sbatch --job-name=pool-g3 ~/CP2/v2/synthesis/hpc/final_generate.sbatch
+   grade3_prior0.1_20261211_040256 1000 <images>` and the same for `grade4_prior0.1_20261211_042313 1500 <images>`
+   (guidance 7.5, 30 steps, 512 px, seeds from 10000, so no seed of the grade checks or previews is reused).
+2. `sbatch ~/CP2/v2/synthesis/hpc/final_filter.sbatch "2a:3=124,4=190;2b:3=522,4=456" <pool> <pool>`. Rules,
+   fixed before generation: the ensemble predicts the LoRA's grade; the nearest-training cosine is not above the
+   grade's real-real median (copy); the non-black share of the corners outside the inscribed circle is not above the
+   99th percentile of the 2,453 real training images (border). Kept images are used in seed order, so 2a is the first
+   part of 2b. If a grade has too few kept images, the job stops and says so: generate another pool with another first
+   seed and pass all pools.
+3. Look at `sheet_kept.jpg` and `sheet_rejected.jpg`, then the smoke and training with the manifest (v2 README,
+   step 5).
+
 ## Outputs (all under `environment/`, which git ignores)
 
 | Path | Content |
@@ -227,3 +246,10 @@ and about 0.2 GB of previews. The setup job prints the free space.
   validation images of the grade, one row per predicted grade with seed, prediction and probability labels, an
   empty row marked "no image predicted"; a missing checkpoint folder and an ungraded folder each stopped it.
   `hpc/check_sheet.sbatch` with a stand-in Python passed the default and a given check folder.
+- Exp 2 images (11 Dec 2026, CPU): `hpc/final_generate.sbatch` on the tiny model wrote two pools in the grade-check
+  format (seeds from 10000; 10050 when given). `final_filter.py` on designed pools (14 grade-3 and 12 grade-4 images
+  made from real images, with designed wrong predictions, copy values and white rims): every image's reasons matched an
+  independent computation, the manifests were nested (2a = first part of 2b), every written image equals the 512 ->
+  384 LANCZOS resize of its pool image, and `train_v2.load_synthetic` accepted the manifest. Too few kept images, an
+  output folder outside `environment/synthesis_v2`, the same pool twice and two identical synthetic images each
+  stopped it. The job scripts, run with a stand-in Python, passed their arguments and stopped on bad ones.
