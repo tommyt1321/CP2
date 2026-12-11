@@ -20,6 +20,8 @@ images are read only by the grade check, to confirm that it reproduces the class
 | `vae_check_grade.py` | SACF (inside `diagnose.sbatch`). The Exp 1 classifiers grade both versions; recall per grade with McNemar's test and a bootstrap interval. |
 | `guidance_compare.py` | SACF (inside `diagnose.sbatch`). The same checkpoint and seeds at two guidance scales, compared image by image. |
 | `check_compare.py` | SACF (inside `grade_check.sbatch` with `--compare-with`). Two graded checks compared image by image on the same seeds and checkpoints. |
+| `img2img_generate.py` | SACF (inside `hpc/img2img_check.sbatch` and `hpc/img2img_pool.sbatch`). Img2img images from real training images with the grade LoRAs (grade 1). |
+| `img2img_decide.py` | SACF (inside `hpc/img2img_check.sbatch`). Strength rule for grade 1 and the pool size. |
 | `final_filter.py` | SACF (inside `hpc/final_filter.sbatch`). Grades and filters the generated pools and writes the Exp 2 manifests. |
 | `check_sheet.py` | SACF (inside `hpc/check_sheet.sbatch`). Contact sheets of a graded check, grouped by the predicted grade, with real images of the grade. |
 | `diagnose_sheet.py` | SACF (inside `diagnose.sbatch`). Two contact sheets (JPG) for a visual check. |
@@ -27,6 +29,8 @@ images are read only by the grade check, to confirm that it reproduces the class
 | `hpc/setup_sd.sbatch` | SACF CPU job, once: environment, weights, unpacking and checking the 512 images. |
 | `hpc/train_lora.sbatch` | SACF GPU job: one LoRA for one grade, then the previews; `--prior-weight W` sets another prior-loss weight. |
 | `hpc/final_generate.sbatch` | SACF GPU job (any 1-GPU L4 partition, 6 h): a pool of images from one grade LoRA at one checkpoint, seeds from 10000. |
+| `hpc/img2img_check.sbatch` | SACF GPU job (any 1-GPU L4 partition, 3 h): img2img grade check, strengths 0.25 / 0.5 / 0.75, grades 1-4, then the decision. |
+| `hpc/img2img_pool.sbatch` | SACF GPU job (any 1-GPU L4 partition, 6 h): an img2img pool at one strength, in the form `final_filter.py` reads. |
 | `hpc/final_filter.sbatch` | SACF GPU job (8c or 4c L4, 2 h): `final_filter.py` on the pools; writes the manifests. |
 | `hpc/check_sheet.sbatch` | SACF CPU job (15 min): the contact sheets of `check_sheet.py` for a graded check (default: job 9426). |
 | `hpc/retrain_prior.sh` | Login node (submits only): the four grade LoRAs with another prior-loss weight, then the grade check after all four. |
@@ -161,11 +165,25 @@ with `scancel <job>`.
 ## Exp 2 training images (added 11 Dec 2026)
 
 Chosen by the grade-check rule on job 9426 (prior-loss weight 0.1): grade 3 at checkpoint 1000 (WEAK, so only with the
-per-image filter) and grade 4 at checkpoint 1500 (PASS); grade 1 failed every check and is not generated this way.
+per-image filter) and grade 4 at checkpoint 1500 (PASS). Grade 1 failed every text-to-image check; its images come
+from img2img (steps 1b and 1c). The amounts include grades 1, 3 and 4 (2a doubles them, 2b raises them to 646).
 1. One pool per grade: `sbatch --job-name=pool-g3 ~/CP2/v2/synthesis/hpc/final_generate.sbatch
    grade3_prior0.1_20261211_040256 1000 <images>` and the same for `grade4_prior0.1_20261211_042313 1500 <images>`
    (guidance 7.5, 30 steps, 512 px, seeds from 10000, so no seed of the grade checks or previews is reused).
-2. `sbatch ~/CP2/v2/synthesis/hpc/final_filter.sbatch "2a:3=124,4=190;2b:3=522,4=456" <pool> <pool>`. Rules,
+1b. Grade 1, img2img check: `sbatch ~/CP2/v2/synthesis/hpc/img2img_check.sbatch`. Each grade's real training images
+   (100 per grade, fixed random order) are noised to a strength of 0.25, 0.5 or 0.75 and denoised with the grade's
+   LoRA (prior-loss weight 0.1, checkpoint 1000 for every grade), seeds 2000-2099, the same source and seed at every
+   strength (SDEdit, Meng et al., 2022; strengths from DA-Fusion, Trabucco et al., 2024, without 1.0, which the
+   text-to-image checks cover). Grades 2-4 give the control of the grade check. The grading is the unchanged grade
+   check (its "step" column is strength x 1000). Strength rule, fixed 11 Dec before any result: strengths that are
+   PASS and not HIGH (else WEAK and not HIGH; HIGH = agreement significantly above the real validation recall, read
+   as copies of the training images the classifiers have seen); among them the highest share of images that would
+   pass all three filters of step 2 (a tie to the higher strength); pool size = needed / that share x 1.2. No
+   eligible strength: Exp 2 without grade 1 (limitation). Look at `img2img_sheet.jpg` (source and all strengths).
+1c. Grade 1 pool at the chosen strength: `sbatch --job-name=pool-g1 ~/CP2/v2/synthesis/hpc/img2img_pool.sbatch
+   grade1_prior0.1_20261211_033319 1000 <strength> <images>` (sources reused in turn, seeds from 10000).
+2. `sbatch ~/CP2/v2/synthesis/hpc/final_filter.sbatch "2a:1=236,3=124,4=190;2b:1=410,3=522,4=456" <pool> <pool>
+   <pool>` (without grade 1 if it failed: `"2a:3=124,4=190;2b:3=522,4=456"`). Rules,
    fixed before generation: the ensemble predicts the LoRA's grade; the nearest-training cosine is not above the
    grade's real-real median (copy); the non-black share of the corners outside the inscribed circle is not above the
    99th percentile of the 2,453 real training images (border). Kept images are used in seed order, so 2a is the first
@@ -184,6 +202,9 @@ per-image filter) and grade 4 at checkpoint 1500 (PASS); grade 1 failed every ch
 | `environment/synthesis_v2/lora_runs/grade<g>_<UTC time>/` | `run_settings.json`, `checkpoint-<step>/` (LoRA weights + optimizer state), `pytorch_lora_weights.safetensors` (last step), `gpu_usage.csv`, `logs/` (TensorBoard), `previews/` |
 | `environment/synthesis_v2/grade_check/check_<job>/` | the grade check (step 8) |
 | `environment/synthesis_v2/diagnose/diag_<job>/` | the diagnosis after the grade check |
+| `environment/synthesis_v2/img2img_check/check_<job>/` | the grade 1 img2img check: images, grading, `img2img_decision.json`, `img2img_sheet.jpg` |
+| `environment/synthesis_v2/final_pools/pool_g<g>_s<step>_[img2img_]<job>/` | the Exp 2 pools |
+| `environment/synthesis_v2/final/final_<job>/` | the Exp 2 images (384 px) and manifests |
 | `~/models/` | the SD 1.5 files, `sd15_lora_base/` and the download record with SHA-256 |
 
 Storage on SACF: about 4.3 GB weights, 1–2 GB environment, 0.65 GB images (plus the tar until it is deleted
@@ -253,3 +274,12 @@ and about 0.2 GB of previews. The setup job prints the free space.
   384 LANCZOS resize of its pool image, and `train_v2.load_synthetic` accepted the manifest. Too few kept images, an
   output folder outside `environment/synthesis_v2`, the same pool twice and two identical synthetic images each
   stopped it. The job scripts, run with a stand-in Python, passed their arguments and stopped on bad ones.
+- Grade 1 img2img (11 Dec 2026, CPU, tiny model, grades 1 and 2 relabelled from the test images): `hpc/img2img_check.sbatch`
+  ran end to end (generation, unchanged grading, decision, sheet). Two images re-generated by a direct diffusers call
+  matched within 1 grey level (batch of 2 vs 1); the source order, the pairing (same source and seed at every
+  strength) and the step column (strength x 1000) were checked. `img2img_decide.py` on seven designed checks chose
+  the expected strength each time (highest usable share, tie to the higher strength, WEAK only without PASS, HIGH
+  excluded, failure, zero usable share), with usable shares equal to an independent computation and the expected pool
+  sizes. `hpc/img2img_pool.sbatch` wrote a pool that `final_filter.py` read; with designed predictions it wrote nested
+  manifests that `train_v2.load_synthetic` accepted. Bad arguments (strength outside 0-1, too many images per set,
+  two runs in a pool, an existing folder, an unknown run or checkpoint) stop the jobs.
