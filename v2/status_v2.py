@@ -2,10 +2,10 @@ r"""List the v2 runs and their state (read-only; safe on the login node).
 
     ~/envs/cp2/bin/python ~/CP2/v2/status_v2.py
 
-For each training run: variant, scheduler, epochs saved, the last epoch's validation loss and
-QWK, the early-stopping counter, when the last epoch was saved, and whether the run has
-finished. For a run that is not finished and whose job is no longer in `squeue`, it prints the
-command that continues it. Smoke runs are listed in one line each.
+For each training run: variant, scheduler, synthetic training images (Exp 2), epochs saved, the last
+epoch's validation loss and QWK, the early-stopping counter, when the last epoch was saved, and whether
+the run has finished. For a run that is not finished and whose job is no longer in `squeue`, it prints
+the command that continues it. Smoke runs are listed in one line each.
 """
 import json
 import sys
@@ -28,6 +28,11 @@ def ago(path):
     return f'{minutes:.0f} min ago' if minutes < 120 else f'{minutes / 60:.1f} h ago'
 
 
+def synthetic(cfg):
+    record = cfg.get('synthetic_training_images')
+    return f" | synthetic images {record.get('images')} ({record.get('manifest')})" if record else ''
+
+
 def main():
     runs = sorted(p for p in FOLDER.glob('run_*') if p.is_dir()) if FOLDER.is_dir() else []
     if not runs:
@@ -40,13 +45,13 @@ def main():
             summary = load(run / 'smoke_summary_v2.json') or {}
             ok = str(summary.get('status', '')).startswith('TECHNICAL_PASS')
             smokes.append(f"  {run.name} | {cfg.get('scheduler_name')} | {'PASS' if ok else 'not passed'} | "
-                          f"{cfg.get('gpu') or 'cpu'}")
+                          f"{cfg.get('gpu') or 'cpu'}{synthetic(cfg)}")
             continue
         if cfg.get('mode') != 'train':
             continue
         history = load(run / 'training_history_v2.json') or []
         summary = load(run / 'training_summary_v2.json')
-        print(f"{run.name} | {cfg.get('variant')} | {cfg.get('scheduler_name')} | {cfg.get('gpu') or 'cpu'}")
+        print(f"{run.name} | {cfg.get('variant')} | {cfg.get('scheduler_name')} | {cfg.get('gpu') or 'cpu'}{synthetic(cfg)}")
         if history:
             last = history[-1]
             val = last['validation']
@@ -62,7 +67,8 @@ def main():
         elif (run / 'last.pt').is_file():
             rel = (run / 'last.pt').relative_to(ROOT).as_posix()
             print('  not finished. If its job is still in `squeue -u $USER`, it is running; otherwise continue it with:')
-            print(f"  sbatch --job-name={cfg.get('variant', '').lower()}-{cfg.get('scheduler_name')} "
+            name = 'exp2' if cfg.get('synthetic_training_images') else cfg.get('scheduler_name')
+            print(f"  sbatch --job-name={cfg.get('variant', '').lower()}-{name} "
                   f"~/CP2/v2/hpc/train.sbatch {cfg.get('variant')} {cfg.get('scheduler_name')} {rel}")
         for stop in sorted(run.glob('interruption_*.json')):
             note = load(stop) or {}

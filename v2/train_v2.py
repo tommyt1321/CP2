@@ -7,6 +7,8 @@ Run from the project root (C:\CP2), always naming the learning-rate schedule:
     python v2/train_v2.py --mode train --variant A3 --scheduler plateau
     python v2/train_v2.py --mode train --variant A3 --scheduler cosine
     python v2/train_v2.py --mode train --variant A3 --scheduler plateau --resume environment/data_audit/training_v2/<run>/last.pt
+    python v2/train_v2.py --scheduler plateau --synthetic-manifest environment/synthesis_v2/<manifest>.csv     # Exp 2 smoke
+    python v2/train_v2.py --mode train --variant A3 --scheduler plateau --synthetic-manifest environment/synthesis_v2/<manifest>.csv
 
 What differs from train_v1.py (the v1 files are imported, never edited):
   * up to 100 epochs; early stopping on the validation weighted loss
@@ -28,7 +30,12 @@ What differs from train_v1.py (the v1 files are imported, never edited):
   * worker processes prepare the images (augmentation, boundary map, superpixels) while the GPU trains
     (--map-workers, default: CPUs - 1, at most 8; 0 = in the training process as in v1). Same inputs:
     augmentation is seeded per image and epoch, and the smoke checks worker output against the serial
-    output bit for bit.
+    output bit for bit;
+  * --synthetic-manifest (Exp 2, 11 Dec 2026): synthetic images listed in a CSV manifest are added to the TRAINING
+    split only (validation and test stay real) and go through the same augmentation, boundary map and superpixels.
+    The training loss uses class weights recomputed from the real + synthetic training rows; the validation loss that
+    drives early stopping and the plateau schedule keeps the real-only weights, so it means the same as in Exp 1.
+    A synthetic run needs a smoke PASS with the same manifest. Without the option, training is exactly Exp 1.
 Everything else is v1: split, preprocessing, augmentation, A0-A3 model, AdamW
 (1e-5 backbone / 1e-4 new layers, weight decay 1e-4), batch 2 x accumulation 2,
 gradient clipping 1.0, float32, train-only class weights, seed 42.
@@ -39,7 +46,8 @@ weight used for the superpixels, worker output against serial output on 16 TRAIN
 then two real updates per variant on the four accepted TRAIN images with a checkpoint round
 trip (model, optimizer, scheduler, RNG). Formal training requires a smoke PASS with the same
 settings, scheduler, code, data, versions and device type.
-Settings fixed on 8 Dec 2026; boundary weight changed on 9 Dec 2026; worker processes added on 10 Dec 2026.
+Settings fixed on 8 Dec 2026; boundary weight changed on 9 Dec 2026; worker processes added on 10 Dec 2026;
+synthetic training images (Exp 2) added on 11 Dec 2026.
 """
 import sys
 from pathlib import Path
@@ -56,6 +64,7 @@ from datetime import datetime, timezone
 import json
 import math
 import os
+import re
 import time
 from uuid import uuid4
 
@@ -64,6 +73,7 @@ if __name__ == '__main__':
     print('Loading training libraries...', flush=True)
 import numpy as np
 import torch
+from PIL import Image
 from torch.nn import functional as F
 import train_v1 as t1
 
@@ -199,6 +209,92 @@ def worker_feed(dataset, method, batches, workers):
     finally:
         _FEED = None
         feed.close()
+
+
+# ---------------------------------------------------------------- synthetic training images (Exp 2, 11 Dec 2026)
+# Synthetic images are listed in a CSV manifest (one row per image) and added to the TRAINING split only. The
+# training loss uses class weights from the real + synthetic training rows (classifier_v1.training_class_weights,
+# unchanged), so the added images are not counted twice. The validation loss that drives early stopping and the
+# plateau schedule keeps the real-only weights: with weights that change with the training set, the same model would
+# get a different monitored loss in Exp 1 and Exp 2, and the stopping decisions could not be compared.
+SYNTHETIC_COLUMNS = ('id_code', 'diagnosis', 'split', 'source', 'output_path', 'output_sha256')
+SYNTHETIC_ID = re.compile(r'syn_[0-9a-z_]+')             # APTOS IDs are 12 hex characters, so these cannot collide
+SYNTHETIC_FOLDER = Path('environment/synthesis_v2')      # the manifest and every synthetic image must be inside
+
+
+def load_synthetic(root, manifest, project):
+    """Checked synthetic training rows of a manifest, and a record of them for the run configuration."""
+    root = Path(root).resolve(); folder = (root / SYNTHETIC_FOLDER).resolve()
+    path = (manifest if manifest.is_absolute() else root / manifest).resolve()
+    require(path.is_file() and folder in path.parents, f'The synthetic manifest must be a file inside {SYNTHETIC_FOLDER}: {path}')
+    rows = d.read_csv(path)
+    require(len(rows) > 0 and set(SYNTHETIC_COLUMNS) <= set(rows[0]),
+            'The synthetic manifest needs the columns ' + ', '.join(SYNTHETIC_COLUMNS) + '.')
+    real_ids = {r['id_code'] for split in project['rows'].values() for r in split}
+    real_files = {p['output_sha256'] for p in project['processed'].values()}
+    out, names, files = [], set(), set()
+    for r in rows:
+        name = r['id_code']
+        require(SYNTHETIC_ID.fullmatch(name) is not None and name not in real_ids and name not in names,
+                f'{name}: a synthetic ID must look like syn_..., be unique and differ from every APTOS ID.')
+        require(r['split'] == 'train' and r['source'] == 'synthetic',
+                f'{name}: synthetic images can only be training rows (split train, source synthetic).')
+        require(r['diagnosis'] in ('0', '1', '2', '3', '4'), f'{name}: invalid grade {r["diagnosis"]!r}.')
+        file = (root / r['output_path']).resolve()
+        require(folder in file.parents and file.suffix == '.png' and file.is_file(),
+                f'{name}: the image must be a PNG file inside {SYNTHETIC_FOLDER}.')
+        digest = d.sha256(file)
+        require(digest == r['output_sha256'], f'{name}: the image differs from its manifest hash.')
+        require(digest not in real_files and digest not in files, f'{name}: the same file as a real image or another synthetic image.')
+        with Image.open(file) as image:
+            require(image.mode == 'RGB' and image.size == (d.SIZE, d.SIZE),
+                    f'{name}: expected an RGB {d.SIZE} x {d.SIZE} image; got {image.mode} {image.size}.')
+        names.add(name); files.add(digest)
+        out.append({'id_code': name, 'diagnosis': r['diagnosis'], 'split': 'train', 'source': 'synthetic',
+                    'path': file, 'output_sha256': digest})
+    out.sort(key=lambda r: r['id_code'])
+    record = {'manifest': path.relative_to(root).as_posix(), 'manifest_sha256': d.sha256(path), 'images': len(out),
+              'counts_by_grade': [sum(r['diagnosis'] == str(g) for r in out) for g in range(5)],
+              'images_sha256': fingerprint([[r['id_code'], r['output_sha256']] for r in out])}
+    return out, record
+
+
+class TrainingImages(d.AptosDataset):
+    """The training split of dataset_v1.AptosDataset followed by the synthetic training images, if any. A synthetic
+    image is read from its own file and, like a real one, checked against its hash on every read."""
+
+    def __init__(self, project, synthetic, seed, verify_file_hash=True):
+        super().__init__(project, 'train', seed=seed, verify_file_hash=verify_file_hash)
+        self.synthetic = {r['id_code']: r for r in synthetic}
+        self.rows = list(self.rows) + list(synthetic)
+
+    def read_image(self, image_id):
+        row = self.synthetic.get(image_id)
+        if row is None:
+            return super().read_image(image_id)
+        if self.verify_file_hash:
+            require(d.sha256(row['path']) == row['output_sha256'], f'{image_id}: synthetic PNG differs from its manifest hash.')
+        with Image.open(row['path']) as source:
+            source.load()
+            require(source.mode == 'RGB' and source.size == (d.SIZE, d.SIZE), f'{image_id}: expected an RGB {d.SIZE} x {d.SIZE} PNG.')
+            return source.copy()
+
+
+def resume_manifest(root, resume, manifest):
+    """The synthetic manifest of a run being resumed: the one in its configuration (none for an Exp 1 run). A manifest
+    given on the command line must be the same file."""
+    if resume is None:
+        return manifest
+    config_path = (resume if resume.is_absolute() else root / resume).resolve().parent / 'training_config_v2.json'
+    if not config_path.is_file():
+        return manifest                                  # the resume checks in main() report the missing run
+    config = json.loads(config_path.read_text(encoding='utf-8'))
+    stored = (config.get('synthetic_training_images') or {}).get('manifest')
+    if manifest is not None:
+        given = (manifest if manifest.is_absolute() else root / manifest).resolve()
+        require(stored is not None and given == (root / stored).resolve(),
+                'The resumed run was trained with another synthetic manifest (or none).')
+    return Path(stored) if stored is not None else None
 
 
 VERSION = 'training_v2'
@@ -470,6 +566,22 @@ def load_context(root, chosen, cfg, device):
     return project, weights, ids, provenance
 
 
+def add_synthetic(root, manifest, project, weights, provenance, device):
+    """Exp 2: the synthetic training images of a manifest and the training class weights from real + synthetic rows.
+    The manifest record joins the core of the provenance, so a run needs a smoke with the same manifest. Without a
+    manifest: no synthetic images and the training weights are the real-only weights (Exp 1)."""
+    if manifest is None:
+        return weights, []
+    synthetic, record = load_synthetic(root, manifest, project)
+    combined, counts = classifier.training_class_weights(project['rows']['train'] + synthetic)
+    record.update(train_class_counts=counts.tolist(), train_class_weights=combined.tolist(),
+                  monitor_class_weights=weights.tolist())
+    provenance['core']['synthetic_training_images'] = record
+    provenance['synthetic_training_images'] = record
+    provenance['core_fingerprint'] = fingerprint(provenance['core'])
+    return combined.to(device), synthetic
+
+
 def find_smoke_run(root, chosen, core_fingerprint, workers):
     """Latest smoke PASS with the same core fingerprint; with worker processes it must also have passed the worker check."""
     folder = root / 'environment/data_audit' / VERSION
@@ -553,11 +665,61 @@ def worker_check(project, ids, cfg, workers):
             'worker_check_items': compared}
 
 
-def smoke_check(project, weights, ids, provenance, cfg, device, output, progress, workers):
+def synthetic_check(project, synthetic, ids, cfg, workers, weights, train_weights):
+    """Synthetic images in the training path, next to the four accepted real images: labels and order, hash checks on
+    every read, augmentation active (epochs 0 and 1 differ), worker output equal to the serial output bit for bit for
+    both superpixel methods, and the class-weight arithmetic (training: real + synthetic rows; monitor: real rows)."""
+    by_grade = {}
+    for r in synthetic:
+        by_grade.setdefault(r['diagnosis'], []).append(r)
+    chosen = [r for g in sorted(by_grade) for r in by_grade[g][:2]]          # first two of every grade
+    lookup = {r['id_code']: r for r in project['rows']['train']}
+    dataset = TrainingImages(project, chosen, cfg['seed'], verify_file_hash=True)
+    dataset.rows = [lookup[i] for i in ids] + chosen                          # local view only
+    compared = 0
+    for epoch in (0, 1):
+        dataset.set_epoch(epoch)
+        for method in BOUNDARY_WEIGHT:
+            serial = PreparedImages(dataset, method)
+            batches = validation_batches(len(dataset.rows), cfg['batch_size'])
+            with worker_feed(dataset, method, batches, workers) as feed:
+                for batch in batches:
+                    items = feed.items(batch, method) if feed is not None else [serial[i] for i in batch]
+                    for item in items:
+                        row = dataset.rows[item['index']]
+                        require(item['label'] == int(row['diagnosis']) and item['id_code'] == row['id_code'],
+                                f"{row['id_code']}: label or order differs.")
+                        if feed is not None:
+                            require(same_item(item, serial[item['index']]),
+                                    f"{item['id_code']} ({method}, epoch {epoch}): worker output differs from the serial output.")
+                        compared += 1
+    for i in range(len(ids), len(dataset.rows)):
+        dataset.set_epoch(0); first = dataset[i]['rgb']
+        dataset.set_epoch(1); second = dataset[i]['rgb']
+        require(not torch.equal(first, second), f"{dataset.rows[i]['id_code']}: augmentation did not change the image.")
+    def expected(rows):
+        counts = torch.tensor([sum(r['diagnosis'] == str(g) for r in rows) for g in range(5)], dtype=torch.long)
+        return (len(rows) / (5 * counts.double())).float()
+    require(torch.equal(train_weights.cpu(), expected(project['rows']['train'] + synthetic)),
+            'Training class weights differ from the real + synthetic training counts.')
+    require(torch.equal(weights.cpu(), expected(project['rows']['train'])), 'Monitor weights differ from the real-only weights.')
+    return {'synthetic_images': len(synthetic),
+            'synthetic_counts_by_grade': [sum(r['diagnosis'] == str(g) for r in synthetic) for g in range(5)],
+            'synthetic_check_images': len(chosen), 'synthetic_check_items': compared,
+            'synthetic_worker_output_matches_serial': True if workers else 'not checked: images prepared in this process',
+            'synthetic_augmentation_active': True, 'synthetic_labels_match_manifest': True,
+            'train_class_weights_real_plus_synthetic': train_weights.cpu().tolist(),
+            'monitor_class_weights_real_only': weights.cpu().tolist()}
+
+
+def smoke_check(project, weights, train_weights, ids, provenance, cfg, device, output, progress, workers, synthetic):
     checks = t1.technical_checks(cfg); checks.update(schedule_and_stopping_checks(cfg))
     checks.update(boundary_weight_check(project, ids, cfg))
     progress.reset('SMOKE worker processes vs serial preparation', 1)
     worker = worker_check(project, ids, cfg, workers); checks.update(worker); results = {}
+    if synthetic:
+        progress.reset('SMOKE synthetic training images', 1)
+        checks.update(synthetic_check(project, synthetic, ids, cfg, workers, weights, train_weights))
     lookup = {r['id_code']: r for r in project['rows']['train']}
     for variant in classifier.ABLATIONS:
         t1.seed_runtime(cfg['seed'])
@@ -574,7 +736,7 @@ def smoke_check(project, weights, ids, provenance, cfg, device, output, progress
             before = t1.cpu_tree(model.state_dict())
             indices = t1.index_groups(4, 4, cfg['seed'], epoch)[0]
             with worker_feed(dataset, model.superpixel_method, microbatches([indices], cfg['batch_size']), workers):
-                stats = t1.train_group(model, optimizer, dataset, indices, weights, cfg, device, progress, audit=True)
+                stats = t1.train_group(model, optimizer, dataset, indices, train_weights, cfg, device, progress, audit=True)
             after = t1.cpu_tree(model.state_dict()); deltas = {}
             for prefix in ('regional.backbone.', 'regional.projection.', 'preparer.', 'encoder.', 'classifier.', 'graph_stage.'):
                 names = [n for n, _ in model.named_parameters() if n.startswith(prefix)]
@@ -646,6 +808,7 @@ def smoke_check(project, weights, ids, provenance, cfg, device, output, progress
                'scheduler_name': cfg['scheduler_name'], 'core_fingerprint': provenance['core_fingerprint'],
                'checks': checks, 'results': results, 'map_workers': workers,
                'unique_train_images': worker.get('worker_check_images', len(ids)), 'validation_images_read': 0,
+               'synthetic_training_images': provenance.get('synthetic_training_images'),
                'test_images_read': 0, 'optimizer_steps_total': 8, 'formal_training_started': False,
                'CUDA_peak_allocated_mib': torch.cuda.max_memory_allocated(device) / 2**20 if device.type == 'cuda' else None,
                'elapsed_seconds': time.perf_counter() - STARTED,
@@ -656,7 +819,7 @@ def smoke_check(project, weights, ids, provenance, cfg, device, output, progress
 
 
 # ---------------------------------------------------------------- formal training
-def fit(project, weights, provenance, cfg, variant, device, output, progress, workers, resume=None):
+def fit(project, weights, train_weights, provenance, cfg, variant, device, output, progress, workers, synthetic, resume=None):
     t1.seed_runtime(cfg['seed'])
     signature = fingerprint({'core': provenance['core_fingerprint'], 'variant': variant})
     model = classifier.RegionalDRModel(variant, pretrained=resume is None, seed=cfg['seed']).to(device)
@@ -677,7 +840,7 @@ def fit(project, weights, provenance, cfg, variant, device, output, progress, wo
         require(isinstance(low_name, str) and Path(low_name).name == low_name and
                 (output / low_name).is_file() and d.sha256(output / low_name) == state['lowest_loss_checkpoint_sha256'],
                 'Lowest-loss checkpoint missing/changed in resumed run.')
-    train = d.AptosDataset(project, 'train', seed=cfg['seed'], verify_file_hash=True)
+    train = TrainingImages(project, synthetic, cfg['seed'], verify_file_hash=True)   # without synthetic: the v1 training split
     val = d.AptosDataset(project, 'validation', seed=cfg['seed'], verify_file_hash=True)
     progress.updates = global_step; stop = False
     for epoch in range(start_epoch, cfg['epochs']):
@@ -687,13 +850,13 @@ def fit(project, weights, provenance, cfg, variant, device, output, progress, wo
         groups = t1.index_groups(len(train), 4, cfg['seed'], epoch)
         with worker_feed(train, model.superpixel_method, microbatches(groups, cfg['batch_size']), workers):
             for indices in groups:
-                step = t1.train_group(model, optimizer, train, indices, weights, cfg, device, progress)
+                step = t1.train_group(model, optimizer, train, indices, train_weights, cfg, device, progress)
                 numerator += step['numerator']; denominator += step['denominator']; global_step += 1
                 del step
         step_after_training(scheduler, cfg)
         progress.reset(f'VALIDATION {variant} epoch {epoch + 1}/{cfg["epochs"]}', len(val))
         with worker_feed(val, model.superpixel_method, validation_batches(len(val), cfg['batch_size']), workers):
-            metrics, predictions = evaluate(model, val, weights, cfg['batch_size'], device, progress)
+            metrics, predictions = evaluate(model, val, weights, cfg['batch_size'], device, progress)   # real-only weights
         require(metrics['qwk'] is not None and math.isfinite(metrics['qwk']), 'Undefined/nonfinite validation QWK.')
         best_update, stop = update_selection(state, metrics, epoch + 1, cfg)
         step_after_validation(scheduler, metrics['weighted_loss'], cfg)
@@ -738,6 +901,9 @@ def fit(project, weights, provenance, cfg, variant, device, output, progress, wo
               f'next LR new layers={lr_next[-1]:.2e}', flush=True)
         if stop: break
     t1.verify_readonly(project, provenance, [])
+    record = provenance.get('synthetic_training_images')
+    if record is not None:
+        require(d.sha256(project['root'] / record['manifest']) == record['manifest_sha256'], 'The synthetic manifest changed during the run.')
     summary = {'status': 'TRAINING_COMPLETE', 'version': VERSION, 'mode': 'train', 'variant': variant,
                'boundary_weight': BOUNDARY_WEIGHT[model.superpixel_method],
                'scheduler_name': cfg['scheduler_name'], 'epochs_completed': len(state['history']),
@@ -745,6 +911,7 @@ def fit(project, weights, provenance, cfg, variant, device, output, progress, wo
                'best_validation_metrics': state['best'], 'best_loss_epoch': state['best_loss_epoch'],
                'best_validation_loss': state['best_val_loss'], 'stopped_early': stop,
                'lr_reductions': state['lr_reductions'], 'train_images': len(train), 'validation_images': len(val),
+               'synthetic_images': len(synthetic), 'synthetic_training_images': record,
                'test_images_read': 0, 'best_checkpoint': state['best_checkpoint_file'], 'last_checkpoint': 'last.pt',
                'lowest_loss_checkpoint': state['lowest_loss_checkpoint_file'],
                'CUDA_peak_allocated_mib': state['cuda_peak_allocated_mib'],
@@ -773,11 +940,11 @@ def main():
                         help='worker processes for augmentation, boundary map and superpixels '
                              '(default: CPUs - 1, at most 8; 0 = in the training process). Does not change results.')
     parser.add_argument('--synthetic-manifest', type=Path,
-                        help='reserved for the synthesis stage (adds synthetic images to TRAIN only); not enabled yet')
+                        help='Exp 2: CSV manifest of synthetic training images inside environment/synthesis_v2 (columns '
+                             'id_code, diagnosis, split, source, output_path, output_sha256); added to TRAIN only. '
+                             'A resumed run uses the manifest stored in its configuration.')
     args = parser.parse_args(); output = None
     try:
-        require(args.synthetic_manifest is None,
-                'Synthetic training images are added in a later stage; --synthetic-manifest is reserved and not enabled yet.')
         require(args.device != 'cuda' or torch.cuda.is_available(), 'CUDA unavailable.')
         device = torch.device('cuda' if args.device == 'cuda' or (args.device == 'auto' and torch.cuda.is_available()) else 'cpu')
         require(args.epochs >= 2 and args.patience > 0 and 0 <= args.seed < 2**32, 'Invalid epoch/patience/seed setting.')
@@ -797,7 +964,14 @@ def main():
         if device.type == 'cuda':
             torch.cuda.reset_peak_memory_stats(device)
         root = args.root.resolve()
+        manifest = resume_manifest(root, args.resume if args.mode == 'train' else None, args.synthetic_manifest)
         project, weights, ids, provenance = load_context(root, args.classifier_run, cfg, device)
+        train_weights, synthetic = add_synthetic(root, manifest, project, weights, provenance, device)
+        if synthetic:
+            record = provenance['synthetic_training_images']
+            print(f"Synthetic training images: {record['images']} from {record['manifest']} | per grade {record['counts_by_grade']} | "
+                  f"training weights {[round(w, 3) for w in record['train_class_weights']]} | "
+                  f"monitor weights (real only) {[round(w, 3) for w in record['monitor_class_weights']]}", flush=True)
         resume = None
         if args.mode == 'train':
             smoke_source = find_smoke_run(root, args.smoke_run, provenance['core_fingerprint'], workers)
@@ -820,9 +994,10 @@ def main():
                                                                'map_workers_first_process': workers, **provenance})
         with t1.Progress() as progress:
             if args.mode == 'smoke':
-                summary = smoke_check(project, weights, ids, provenance, cfg, device, output, progress, workers)
+                summary = smoke_check(project, weights, train_weights, ids, provenance, cfg, device, output, progress, workers, synthetic)
             else:
-                summary = fit(project, weights, provenance, cfg, args.variant, device, output, progress, workers, resume)
+                summary = fit(project, weights, train_weights, provenance, cfg, args.variant, device, output, progress, workers,
+                              synthetic, resume)
         if args.mode == 'smoke':
             print(f'\nV2 SMOKE CHECK: PASS | scheduler={args.scheduler} (technical checks only; formal training not started)')
             print('Plateau schedule vs reference: PASS | Cosine T_max=epochs: PASS | Early stop on validation loss: PASS | '
@@ -835,12 +1010,18 @@ def main():
                       f"({summary['checks']['worker_check_items']} items, {summary['checks']['worker_check_images']} TRAIN images)")
             else:
                 print('Worker processes: 0 (images prepared in the training process; worker check not run)')
+            if synthetic:
+                c = summary['checks']
+                print(f"Synthetic training images: {c['synthetic_images']} (per grade {c['synthetic_counts_by_grade']}) | "
+                      f"labels, hashes and augmentation: PASS ({c['synthetic_check_items']} items) | worker output = serial output: "
+                      f"{'PASS' if workers else 'not checked (no worker processes)'} | class weights: PASS")
             print('Model/optimizer/scheduler/RNG checkpoint restore: PASS | Validation/test images read: 0')
             if device.type == 'cuda':
                 print(f'CUDA peak allocated: {summary["CUDA_peak_allocated_mib"]:.1f} MiB')
         else:
             print(f'\nTRAINING COMPLETE | {args.variant} | {args.scheduler} | epochs {summary["epochs_completed"]} | '
-                  f'best QWK epoch {summary["best_epoch"]} | stopped early: {summary["stopped_early"]} | test images read: 0')
+                  f'best QWK epoch {summary["best_epoch"]} | stopped early: {summary["stopped_early"]} | '
+                  f'synthetic training images: {summary["synthetic_images"]} | test images read: 0')
         print(f'Total elapsed: {time.perf_counter() - STARTED:.1f}s\nSaved: {output}')
         return 0
     except (Exception, KeyboardInterrupt) as exc:

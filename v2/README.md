@@ -7,18 +7,21 @@ The v1 files in the project root are imported unchanged; v1 results stay the CP2
 On 9 Dec 2026 the boundary weight γ of A1/A3 was raised from 2 to 50 (see the table below).
 On 10 Dec 2026 worker processes took over the per-image CPU work (augmentation, boundary map,
 superpixels) so the GPU waits less; the model inputs and results are unchanged (see the table below).
+On 11 Dec 2026 `--synthetic-manifest` was added for Exp 2 (synthetic training images, step 5); without it the
+training is unchanged.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `train_v2.py` | Training with the v2 rules. `--mode smoke` (default) checks everything on training images only (16 for the worker check, 4 for the updates); `--mode train` runs one variant. |
+| `train_v2.py` | Training with the v2 rules. `--mode smoke` (default) checks everything on training images only (16 for the worker check, 4 for the updates); `--mode train` runs one variant; `--synthetic-manifest` adds synthetic training images (Exp 2). |
 | `compare_v2.py` | Paired bootstrap of two runs on their saved validation predictions; `--pilot` applies the schedule decision rule. |
 | `requirements_v2.txt` | Library versions (same as the laptop v1 environment) and install commands. |
 | `time_v2.py` | Estimates the epoch time on the current machine (a few real updates; nothing saved except a small JSON). |
 | `hpc/setup_data.sbatch` | SACF CPU job: unpacks the uploaded data archive and checks every image against the manifest. |
 | `hpc/gpu_check.sbatch` | SACF GPU job: node and GPU info, the v2 smoke for both schedulers, then `time_v2.py`. |
-| `hpc/train.sbatch` | SACF GPU job (gpu-4c-l4-1g, 24 h): one formal training run; an optional third argument continues a run from its `last.pt`. |
+| `hpc/smoke.sbatch` | SACF GPU job (gpu-4c-l4-1g, 30 min): one smoke for one scheduler, optionally with a synthetic manifest (Exp 2). |
+| `hpc/train.sbatch` | SACF GPU job (gpu-4c-l4-1g, 24 h): one formal training run; an optional third argument continues a run from its `last.pt` or, for Exp 2, names the synthetic manifest (`.csv`). |
 | `status_v2.py` | Lists the v2 runs: epochs saved, last validation loss and QWK, early-stopping counter, finished or not, and the command that continues an unfinished run. |
 
 ## What changes from v1
@@ -97,8 +100,44 @@ factor 0.5, patience 4 and early-stopping patience 10, so A3 is trained again wi
 
 ## Step 4 — remaining runs
 
-A0, A1, A2 and A3 (again) with ReduceLROnPlateau. Synthetic images are added in a later stage
-(`--synthetic-manifest` is reserved and stops with a message until that stage).
+A0, A1, A2 and A3 (again) with ReduceLROnPlateau (Exp 1, real training images only).
+
+## Step 5 — Exp 2: synthetic training images (added 11 Dec 2026)
+
+The synthetic images are listed in a CSV manifest inside `environment/synthesis_v2/` with at least these columns
+(other columns, such as the prompt or seed, are kept but not used):
+
+| Column | Value |
+|---|---|
+| `id_code` | `syn_` followed by lower-case letters, digits or `_` (cannot collide with the 12-character APTOS IDs); unique |
+| `diagnosis` | grade 0–4 |
+| `split`, `source` | `train`, `synthetic` (synthetic images are never used for validation or test) |
+| `output_path` | the PNG, relative to the project root and inside `environment/synthesis_v2/`; RGB 384 × 384 |
+| `output_sha256` | SHA-256 of that PNG |
+
+What changes with a manifest:
+
+- The synthetic rows are added after the real training rows; they get the same augmentation, boundary map and
+  superpixels as real training images, and each file is checked against its hash on every read.
+- The training loss uses class weights N / (5 · count) from the real + synthetic training rows
+  (`classifier_v1.training_class_weights`, unchanged), so the added images are not counted twice.
+- The validation loss that drives early stopping and the plateau schedule keeps the real-only weights of Exp 1:
+  with weights that change with the training set, the same model would get a different monitored loss in Exp 1
+  and Exp 2, and the stopping decisions could not be compared.
+- The manifest (path, hash, counts per grade, image hashes) and both weight vectors are stored in
+  `training_config_v2.json` and in the fingerprint, so an Exp 2 run needs a smoke with the same manifest.
+  The smoke also checks the synthetic images in the training path: labels and order, hashes, augmentation active,
+  worker output equal to the serial output bit for bit, and the weight arithmetic.
+- A run is continued with its `last.pt` only; the manifest stored in the run is used again, and naming another
+  manifest is refused.
+
+The manifest is refused if a row breaks any rule above, if two rows share a file, or if a synthetic image is the
+same file as a real processed image. On the HPC (the manifest path is an example):
+
+```bash
+sbatch ~/CP2/v2/hpc/smoke.sbatch plateau environment/synthesis_v2/<folder>/manifest.csv
+sbatch --job-name=a3-exp2 ~/CP2/v2/hpc/train.sbatch A3 plateau environment/synthesis_v2/<folder>/manifest.csv
+```
 
 ## Boundary weight and later evaluation
 
@@ -177,6 +216,13 @@ Portal https://ondemand-sacf.sunway.edu.my (Open OnDemand + Slurm, cluster Lumie
    (7 on gpu-4c-l4-1g, which gives the job 8 CPUs), and a `V2 TIMING` block with the new epoch time
    (9 Dec, serial: 0.494 h per A3 epoch). Then submit the four `sbatch` lines of step 7 again.
 
+9. Exp 2 (synthetic training images, step 5): `cd ~/CP2 && git pull` (after any running job that reads
+   `train_v2.py` has finished), then `sbatch ~/CP2/v2/hpc/smoke.sbatch plateau <manifest>.csv`; when its log
+   ends with `V2 SMOKE CHECK: PASS` and shows the `Synthetic training images` line, submit
+   `sbatch --job-name=<variant>-exp2 ~/CP2/v2/hpc/train.sbatch <variant> plateau <manifest>.csv`. The change of
+   `train_v2.py` changes the code fingerprint, so Exp 1 smokes no longer match; Exp 1 is finished and is not
+   rerun.
+
 Watch jobs with `squeue -u $USER` or Jobs -> Active Jobs; cancel with `scancel <job id>`.
 Use the same GPU type for every classifier run so the comparisons stay fair. Download only small
 result files (JSON, npz): downloads cost credit and one download is limited to 1 GB.
@@ -222,3 +268,27 @@ run. Both smokes PASS with workers; their 8 update losses equal those of the 9 D
 `spawn` start method (Windows) gives the same output. `time_v2.py` runs with workers. On this 2-core test
 machine 2 workers prepared images 1.3 times faster than the serial path; the SACF speed-up is measured by
 `time_v2.py` in `gpu_check.sbatch`.
+
+Synthetic training images (11 Dec 2026): `train_v2.py`, `status_v2.py` and `hpc/train.sbatch` changed and
+`hpc/smoke.sbatch` is new (the v1 files are unchanged).
+- Without a manifest, a 2-epoch A3 run with the new `train_v2.py` equalled the same run with the Exp 1 code bit for
+  bit: every model, optimizer, scheduler and RNG tensor of the three checkpoints, both validation files (logits and
+  probabilities included), the history apart from times, and the images and class weights of every update. Only the
+  code fingerprint differs, because the file changed.
+- With a test manifest of 6 synthetic images (grades 1, 3 and 4, RGB 384 × 384), every epoch contained the 6
+  synthetic images in a new shuffled order, and every update used the real + synthetic class weights. The logged
+  validation loss equals the loss recomputed from the saved logits with the real-only weights (difference at most
+  6 × 10⁻⁸, float32 rounding) and differs from the loss with the real + synthetic weights.
+- 19 faulty inputs were refused with a message: 14 faulty manifests (outside the folder, a missing column, empty, an
+  APTOS-like or repeated ID, another split or source, grade 5, an image outside the folder, a wrong hash, a copy of a
+  real image, two rows with one file, 512 × 512, greyscale), continuing a run with another manifest or with a
+  manifest the run did not use, wrong training or monitor weights, and an image changed after loading.
+- The smoke with the test manifest passed; with 1 worker process the synthetic images from the workers equalled the
+  serial output bit for bit (40 items). Training refused a manifest without its own smoke. A run stopped in epoch 2
+  and continued from `last.pt` (the manifest taken from the run) equalled the uninterrupted run bit for bit;
+  continuing it with another manifest was refused.
+- `status_v2.py` shows the synthetic images of each run and smoke and names the continue job `<variant>-exp2`.
+  `train.sbatch` and `smoke.sbatch`, run with a stand-in Python, gave the intended command for every argument form
+  and stopped on a missing or wrong manifest.
+These tests ran on a CPU with random stand-in backbone weights and tiny subsets: they check the code paths, not
+accuracy or speed. The smoke with the real manifest on SACF is the first GPU check.
