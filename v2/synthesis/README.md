@@ -22,6 +22,7 @@ images are read only by the grade check, to confirm that it reproduces the class
 | `check_compare.py` | SACF (inside `grade_check.sbatch` with `--compare-with`). Two graded checks compared image by image on the same seeds and checkpoints. |
 | `img2img_generate.py` | SACF (inside `hpc/img2img_check.sbatch` and `hpc/img2img_pool.sbatch`). Img2img images from real training images with the grade LoRAs (grade 1). |
 | `img2img_decide.py` | SACF (inside `hpc/img2img_check.sbatch`). Strength rule for grade 1 and the pool size. |
+| `border_diag.py` | SACF (inside `hpc/border_diag.sbatch`). Corner statistics of the pools and the real training images; measures only. |
 | `final_filter.py` | SACF (inside `hpc/final_filter.sbatch`). Grades and filters the generated pools and writes the Exp 2 manifests. |
 | `check_sheet.py` | SACF (inside `hpc/check_sheet.sbatch`). Contact sheets of a graded check, grouped by the predicted grade, with real images of the grade. |
 | `diagnose_sheet.py` | SACF (inside `diagnose.sbatch`). Two contact sheets (JPG) for a visual check. |
@@ -31,6 +32,7 @@ images are read only by the grade check, to confirm that it reproduces the class
 | `hpc/final_generate.sbatch` | SACF GPU job (any 1-GPU L4 partition, 6 h): a pool of images from one grade LoRA at one checkpoint, seeds from 10000. |
 | `hpc/img2img_check.sbatch` | SACF GPU job (any 1-GPU L4 partition, 3 h): img2img grade check, strengths 0.25 / 0.5 / 0.75, grades 1-4, then the decision. |
 | `hpc/img2img_pool.sbatch` | SACF GPU job (any 1-GPU L4 partition, 6 h): an img2img pool at one strength, in the form `final_filter.py` reads. |
+| `hpc/border_diag.sbatch` | SACF CPU job (cpu-8c-cmp, 1 h): `border_diag.py` on the pools (after the filter of 11 Dec rejected most text-to-image images on the border check). |
 | `hpc/final_filter.sbatch` | SACF GPU job (8c or 4c L4, 2 h): `final_filter.py` on the pools; writes the manifests. |
 | `hpc/check_sheet.sbatch` | SACF CPU job (15 min): the contact sheets of `check_sheet.py` for a graded check (default: job 9426). |
 | `hpc/retrain_prior.sh` | Login node (submits only): the four grade LoRAs with another prior-loss weight, then the grade check after all four. |
@@ -283,3 +285,6 @@ and about 0.2 GB of previews. The setup job prints the free space.
   sizes. `hpc/img2img_pool.sbatch` wrote a pool that `final_filter.py` read; with designed predictions it wrote nested
   manifests that `train_v2.load_synthetic` accepted. Bad arguments (strength outside 0-1, too many images per set,
   two runs in a pool, an existing folder, an unknown run or checkpoint) stop the jobs.
+- Border diagnosis (11 Dec 2026, CPU): `hpc/border_diag.sbatch` on two designed pools and the tiny-model img2img pool;
+  its share of corner pixels above 7 equalled `final_filter.py`'s value for all 26 designed images (difference 0); the
+  sheet shows each image, a x8 brightened copy and the non-black corner pixels in red.
