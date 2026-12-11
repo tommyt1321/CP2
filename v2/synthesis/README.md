@@ -20,10 +20,12 @@ images are read only by the grade check, to confirm that it reproduces the class
 | `vae_check_grade.py` | SACF (inside `diagnose.sbatch`). The Exp 1 classifiers grade both versions; recall per grade with McNemar's test and a bootstrap interval. |
 | `guidance_compare.py` | SACF (inside `diagnose.sbatch`). The same checkpoint and seeds at two guidance scales, compared image by image. |
 | `check_compare.py` | SACF (inside `grade_check.sbatch` with `--compare-with`). Two graded checks compared image by image on the same seeds and checkpoints. |
+| `check_sheet.py` | SACF (inside `hpc/check_sheet.sbatch`). Contact sheets of a graded check, grouped by the predicted grade, with real images of the grade. |
 | `diagnose_sheet.py` | SACF (inside `diagnose.sbatch`). Two contact sheets (JPG) for a visual check. |
 | `requirements_sd.txt` | Package versions of `~/envs/sd`. |
 | `hpc/setup_sd.sbatch` | SACF CPU job, once: environment, weights, unpacking and checking the 512 images. |
 | `hpc/train_lora.sbatch` | SACF GPU job: one LoRA for one grade, then the previews; `--prior-weight W` sets another prior-loss weight. |
+| `hpc/check_sheet.sbatch` | SACF CPU job (15 min): the contact sheets of `check_sheet.py` for a graded check (default: job 9426). |
 | `hpc/retrain_prior.sh` | Login node (submits only): the four grade LoRAs with another prior-loss weight, then the grade check after all four. |
 | `hpc/grade_check.sbatch` | SACF GPU job: the grade check (generation, then grading). |
 | `hpc/diagnose.sbatch` | SACF GPU job: the diagnosis after the grade check (autoencoder check, higher guidance, contact sheets). |
@@ -221,3 +223,7 @@ and about 0.2 GB of previews. The setup job prints the free space.
   grades x 100 seeds) matched an independent computation (McNemar p within 4.4e-16 of SciPy). `hpc/retrain_prior.sh`
   with a stand-in `sbatch`: four LoRA jobs, then the grade check with `afterok` on all four; a wrong weight, fewer
   than 2,000 steps, a missing reference and a failed submission each stopped it.
+- Contact sheets (11 Dec 2026, CPU): `check_sheet.py` on the tiny-model check (two panels): one row of real
+  validation images of the grade, one row per predicted grade with seed, prediction and probability labels, an
+  empty row marked "no image predicted"; a missing checkpoint folder and an ungraded folder each stopped it.
+  `hpc/check_sheet.sbatch` with a stand-in Python passed the default and a given check folder.
