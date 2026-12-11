@@ -10,14 +10,22 @@
 # CP2 synthesis on SACF: grade and filter the generated pools and write the Exp 2 manifests (final_filter.py).
 # Partitions: 8 or 4 CPU cores (the grading is CPU-bound; 2 cores would be several times slower).
 #
-# usage: sbatch ~/CP2/v2/synthesis/hpc/final_filter.sbatch [--mask-background] "<manifest>[;<manifest>...]" <pool folder> [...]
+# usage: sbatch ~/CP2/v2/synthesis/hpc/final_filter.sbatch [--mask-background] [--exclude <csv>] "<manifest>[;<manifest>...]" <pool folder> [...]
+#   --exclude: images removed after the visual review (final_filter.py docstring; added 12 Dec 2026); path relative to ~/CP2
 #   --mask-background: background outside the inscribed circle set to 0, copy recomputed, rim check (final_filter.py
 #   docstring; added 11 Dec 2026 after the first run stopped on the border check)
 #   manifest = name:grade=count,grade=count, e.g. "2a:3=124,4=190;2b:3=522,4=456"
 #   pool folder relative to ~/CP2, e.g. environment/synthesis_v2/final_pools/pool_g3_s1000_<job>
 set -uo pipefail
-USAGE='usage: sbatch final_filter.sbatch [--mask-background] "<name:grade=count,...>[;...]" <pool folder> [<pool folder> ...]'
-MASK=(); if [ "${1:-}" = "--mask-background" ]; then MASK=(--mask-background); shift; fi
+USAGE='usage: sbatch final_filter.sbatch [--mask-background] [--exclude <csv>] "<name:grade=count,...>[;...]" <pool folder> [<pool folder> ...]'
+MASK=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mask-background) MASK+=(--mask-background); shift ;;
+    --exclude) [ -n "${2:-}" ] || { echo "$USAGE"; exit 1; }; MASK+=(--exclude "$2"); shift 2 ;;
+    *) break ;;
+  esac
+done
 SPECS="${1:?$USAGE}"; shift
 [ $# -ge 1 ] || { echo "$USAGE"; exit 1; }
 PROJECT="${CP2_ROOT:-$HOME/CP2}"

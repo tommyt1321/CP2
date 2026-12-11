@@ -40,6 +40,11 @@ and written. The checks then are:
           0.46-0.50 x 384 from the centre that are bright (max > 30; the dark edge of real photos is not counted) and
           not red-dominant (max(G, B) >= R, as a white, blue or green ring is and the retina is not) is not above
           the 99th percentile of the same share over the 2,453 real training images.
+
+--exclude <csv> (added 12 Dec 2026): images listed by id_code (columns id_code, reason) are removed with the reason
+"visual", whatever the other checks say; the next kept images take their places. For the visual review of the kept
+images (review_sheets.py), with the criterion fixed before the review: two or more optic discs in one image
+(anatomically impossible). Every listed id_code must be an image of the given pools.
 """
 import argparse
 import csv
@@ -131,7 +136,7 @@ def rejected_sheet(out, pool_rows, masked):
     """Up to 8 images per grade and reason (border, copy, rim), as prepared for grading."""
     entries = []
     for g in sorted({r['grade'] for r in pool_rows}):
-        for reason in ('border', 'copy', 'rim'):
+        for reason in ('border', 'copy', 'rim', 'visual'):
             rows = [r for r in pool_rows if r['grade'] == g and reason in r['reasons'].split('+')][:8]
             entries += [(prepare(r['path'], masked), f"{reason} g{g} seed {r['seed']} "
                          f"{r['rim_share'] if reason == 'rim' else r['corner_nonblack_share']:.2f}") for r in rows]
@@ -192,6 +197,8 @@ def main():
     parser.add_argument('--map-workers', type=int, default=None)
     parser.add_argument('--mask-background', action='store_true', help='set the background outside the inscribed circle '
                         'to 0 and add the rim check (see above)')
+    parser.add_argument('--exclude', type=Path, default=None, help='CSV (id_code, reason) of images removed after the '
+                        'visual review (see above)')
     args = parser.parse_args()
     masked = args.mask_background
     started = time.perf_counter()
@@ -240,6 +247,22 @@ def main():
             for g, n in counts.items():
                 needed[g] = max(needed.get(g, 0), n)
         require(set(needed) <= {r['grade'] for r in pool_rows}, f'No pool for grade(s) {sorted(set(needed) - {r["grade"] for r in pool_rows})}.')
+
+        # ---- visual exclusions
+        excluded, exclusion_record = {}, None
+        if args.exclude is not None:
+            path = args.exclude if args.exclude.is_absolute() else root / args.exclude
+            with open(path, encoding='utf-8', newline='') as stream:
+                for r in csv.DictReader(stream):
+                    require(r['id_code'] not in excluded, f'{r["id_code"]} is listed twice in {path.name}.')
+                    excluded[r['id_code']] = r.get('reason', '')
+            known = {r['id_code'] for r in pool_rows}
+            unknown = sorted(set(excluded) - known)
+            require(not unknown, f'{len(unknown)} listed images are not in the pools, e.g. {unknown[:3]}.')
+            exclusion_record = {'file': str(path), 'sha256': d.sha256(path), 'images': len(excluded)}
+            print(f'Visual exclusions: {len(excluded)} images listed in {path.name} '
+                  + ', '.join(f'grade {g}: {sum(r["id_code"] in excluded for r in pool_rows if r["grade"] == g)}'
+                              for g in sorted({r['grade'] for r in pool_rows})), flush=True)
 
         # ---- copy check on the prepared images (--mask-background only); fails early if the feature weights are missing
         for r in pool_rows:
@@ -311,6 +334,8 @@ def main():
                 reasons.append('border')
             if masked and r['rim_share'] > rim_threshold:
                 reasons.append('rim')
+            if r['id_code'] in excluded:
+                reasons.append('visual')
             r['kept'] = not reasons
             r['reasons'] = '+'.join(reasons)
 
@@ -327,11 +352,13 @@ def main():
                 'failed_copy': sum('copy' in r['reasons'] for r in rows),
                 'failed_border': sum('border' in r['reasons'] for r in rows),
                 'failed_rim': sum('rim' in r['reasons'] for r in rows),
+                'failed_visual': sum('visual' in r['reasons'] for r in rows),
                 'predicted_counts': np.bincount([r['predicted'] for r in rows], minlength=5).tolist()}
             c = counts_table[str(g)]
             print(f"Grade {g}: {c['generated']} generated | predicted 0-4 {c['predicted_counts']} | failed grade "
                   f"{c['failed_grade']}, copy {c['failed_copy']}, border {c['failed_border']}"
-                  + (f", rim {c['failed_rim']}" if masked else '') + f" | kept {c['kept']} "
+                  + (f", rim {c['failed_rim']}" if masked else '') + (f", visual {c['failed_visual']}" if excluded else '')
+                  + f" | kept {c['kept']} "
                   f"({c['kept'] / max(1, c['generated']):.1%})", flush=True)
         short = {g: (n, len(kept.get(g, []))) for g, n in needed.items() if len(kept.get(g, [])) < n}
         if short:   # keep the per-image decisions and the rejected sheet, so a stopped run can still be inspected
@@ -405,7 +432,7 @@ def main():
                                                  f'the ring {RIM_INNER}-{MASK_RADIUS} x size <= {BORDER_PERCENTILE}th percentile '
                                                  f'of the real training images (added 11 Dec 2026 after the first filter run)')
                                                 if masked else 'none'},
-                   'rim_threshold': rim_threshold,
+                   'rim_threshold': rim_threshold, 'visual_exclusions': exclusion_record,
                    'real_rim_share': {'median': float(np.median(real_rims)), 'p99': rim_threshold, 'max': float(real_rims.max())},
                    'border_threshold': border_threshold,
                    'real_corner_share': {'images': int(len(real_shares)), 'median': float(np.median(real_shares)),

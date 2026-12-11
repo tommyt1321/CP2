@@ -23,6 +23,7 @@ images are read only by the grade check, to confirm that it reproduces the class
 | `img2img_generate.py` | SACF (inside `hpc/img2img_check.sbatch` and `hpc/img2img_pool.sbatch`). Img2img images from real training images with the grade LoRAs (grade 1). |
 | `img2img_decide.py` | SACF (inside `hpc/img2img_check.sbatch`). Strength rule for grade 1 and the pool size. |
 | `border_diag.py` | SACF (inside `hpc/border_diag.sbatch`). Corner statistics of the pools and the real training images; measures only. |
+| `review_sheets.py` | SACF (inside `hpc/review_sheets.sbatch`). Numbered contact sheets of the kept images of a filter run, for the visual review. |
 | `final_filter.py` | SACF (inside `hpc/final_filter.sbatch`). Grades and filters the generated pools and writes the Exp 2 manifests. |
 | `check_sheet.py` | SACF (inside `hpc/check_sheet.sbatch`). Contact sheets of a graded check, grouped by the predicted grade, with real images of the grade. |
 | `diagnose_sheet.py` | SACF (inside `diagnose.sbatch`). Two contact sheets (JPG) for a visual check. |
@@ -33,6 +34,7 @@ images are read only by the grade check, to confirm that it reproduces the class
 | `hpc/img2img_check.sbatch` | SACF GPU job (any 1-GPU L4 partition, 3 h): img2img grade check, strengths 0.25 / 0.5 / 0.75, grades 1-4, then the decision. |
 | `hpc/img2img_pool.sbatch` | SACF GPU job (any 1-GPU L4 partition, 6 h): an img2img pool at one strength, in the form `final_filter.py` reads. |
 | `hpc/border_diag.sbatch` | SACF CPU job (cpu-8c-cmp, 1 h): `border_diag.py` on the pools (after the filter of 11 Dec rejected most text-to-image images on the border check). |
+| `hpc/review_sheets.sbatch` | SACF CPU job (cpu-8c-cmp, 30 min): `review_sheets.py`. |
 | `hpc/final_filter.sbatch` | SACF GPU job (8c or 4c L4, 2 h): `final_filter.py` on the pools; writes the manifests. |
 | `hpc/check_sheet.sbatch` | SACF CPU job (15 min): the contact sheets of `check_sheet.py` for a graded check (default: job 9426). |
 | `hpc/retrain_prior.sh` | Login node (submits only): the four grade LoRAs with another prior-loss weight, then the grade check after all four. |
@@ -198,6 +200,13 @@ from img2img (steps 1b and 1c). The amounts include grades 1, 3 and 4 (2a double
    set to 0 outside the inscribed circle, as the real images are padded with 0; it is graded, checked and written in
    that form, the copy cosine is recomputed on it, and a rim check (bright, not red-dominant pixels in the ring
    0.46-0.50 x size, 99th percentile of the real training images) catches a coloured ring inside the circle.
+2c. Visual review (added 12 Dec 2026, the "visual spot check" of the plan): the kept sheet of job 9480 showed images
+   with two optic discs (grade 4 about 5 of 16, grade 3 2 of 16). `sbatch ~/CP2/v2/synthesis/hpc/review_sheets.sbatch
+   environment/synthesis_v2/final/final_9480 1=240,3=192,4=333` prints the first kept images per grade, numbered in the
+   order the manifests use them. Criterion, fixed before the review: an image with two or more optic discs is excluded.
+   The excluded id_codes go into a CSV (id_code, reason) in `v2/synthesis/exclusions/`, and the filter is run again
+   with `final_filter.sbatch --mask-background --exclude <csv> "<manifests>" <pools>`; the next kept images take the
+   places of the excluded ones.
 3. Look at `sheet_kept.jpg` and `sheet_rejected.jpg`, then the smoke and training with the manifest (v2 README,
    step 5).
 
@@ -303,3 +312,8 @@ and about 0.2 GB of previews. The setup job prints the free space.
   LANCZOS resize; manifests nested; `train_v2.load_synthetic` accepted the manifest with the new columns. The earlier
   filter tests (no mask, img2img pool) gave the same results as before. A stopped run now also writes
   `pool_decisions.csv` and `sheet_rejected.jpg`.
+- Visual review and exclusion (12 Dec 2026, CPU): `hpc/review_sheets.sbatch` on the masked designed filter output listed
+  the first kept images per grade in manifest order with the right "used" flags and numbers; `final_filter.py --exclude`
+  removed the three listed images (reason "visual") and the manifest took the next kept images, as computed
+  independently; `train_v2.load_synthetic` accepted it; an unknown or twice-listed id_code stops the run. The earlier
+  filter tests gave the same results as before; the job script passes both options in either order.
