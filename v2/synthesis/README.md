@@ -191,6 +191,13 @@ from img2img (steps 1b and 1c). The amounts include grades 1, 3 and 4 (2a double
    99th percentile of the 2,453 real training images (border). Kept images are used in seed order, so 2a is the first
    part of 2b. If a grade has too few kept images, the job stops and says so: generate another pool with another first
    seed and pass all pools.
+2b. Background mask (added 11 Dec 2026, a deviation from the rules above): the first filter run stopped because
+   3,886 of 3,900 grade-3 and 1,831 of 1,950 grade-4 text-to-image images failed the border check; `hpc/border_diag.sbatch`
+   (job 9476) showed image content in their corners (median corner max(R, G, B) about 100), not dark grey. With
+   `final_filter.sbatch --mask-background "<manifests>" <pools>` every pool image (all grades) is resized to 384 and
+   set to 0 outside the inscribed circle, as the real images are padded with 0; it is graded, checked and written in
+   that form, the copy cosine is recomputed on it, and a rim check (bright, not red-dominant pixels in the ring
+   0.46-0.50 x size, 99th percentile of the real training images) catches a coloured ring inside the circle.
 3. Look at `sheet_kept.jpg` and `sheet_rejected.jpg`, then the smoke and training with the manifest (v2 README,
    step 5).
 
@@ -288,3 +295,11 @@ and about 0.2 GB of previews. The setup job prints the free space.
 - Border diagnosis (11 Dec 2026, CPU): `hpc/border_diag.sbatch` on two designed pools and the tiny-model img2img pool;
   its share of corner pixels above 7 equalled `final_filter.py`'s value for all 26 designed images (difference 0); the
   sheet shows each image, a x8 brightened copy and the non-black corner pixels in red.
+- Background mask (11 Dec 2026, CPU): `final_filter.py --mask-background` on designed pools (25 images: retina filling
+  the frame, a light-blue ring inside the circle, normal images; designed wrong predictions). The grading dataset handed
+  out the masked 384 images; every recomputed copy cosine equalled an independent DenseNet121 computation (< 1e-4);
+  corner share 0 after the mask; rim shares and reasons equalled an independent computation; every ring image failed
+  the rim check; without the mask the full-frame images failed the border check; written images equal the masked
+  LANCZOS resize; manifests nested; `train_v2.load_synthetic` accepted the manifest with the new columns. The earlier
+  filter tests (no mask, img2img pool) gave the same results as before. A stopped run now also writes
+  `pool_decisions.csv` and `sheet_rejected.jpg`.
