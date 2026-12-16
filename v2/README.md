@@ -9,6 +9,7 @@ On 10 Dec 2026 worker processes took over the per-image CPU work (augmentation, 
 superpixels) so the GPU waits less; the model inputs and results are unchanged (see the table below).
 On 11 Dec 2026 `--synthetic-manifest` was added for Exp 2 (synthetic training images, step 5); without it the
 training is unchanged.
+On 16 Dec 2026 `evaluate_v2.py` was added: the v2 models on the APTOS test split and on IDRiD (step 6).
 
 ## Files
 
@@ -23,6 +24,8 @@ training is unchanged.
 | `hpc/smoke.sbatch` | SACF GPU job (gpu-4c-l4-1g, 30 min): one smoke for one scheduler, optionally with a synthetic manifest (Exp 2). |
 | `hpc/train.sbatch` | SACF GPU job (gpu-4c-l4-1g, 24 h): one formal training run; an optional third argument continues a run from its `last.pt` or, for Exp 2, names the synthetic manifest (`.csv`). |
 | `status_v2.py` | Lists the v2 runs: epochs saved, last validation loss and QWK, early-stopping counter, finished or not, and the command that continues an unfinished run. |
+| `evaluate_v2.py` | Step 6: the five v2 models (Exp 1 A0–A3, Exp 2a A3) on the APTOS test split and the IDRiD cohorts, after a validation reproduction check; `--check-only` checks the inputs without reading images. |
+| `hpc/evaluate.sbatch` | SACF GPU job (gpu-4c-l4-1g, 3 h limit): unpacks the IDRiD archive if one is named, then runs `evaluate_v2.py`. |
 
 ## What changes from v1
 
@@ -139,12 +142,46 @@ sbatch ~/CP2/v2/hpc/smoke.sbatch plateau environment/synthesis_v2/<folder>/manif
 sbatch --job-name=a3-exp2 ~/CP2/v2/hpc/train.sbatch A3 plateau environment/synthesis_v2/<folder>/manifest.csv
 ```
 
+## Step 6 — APTOS test and IDRiD (added 16 Dec 2026)
+
+`evaluate_v2.py` evaluates the validation-selected checkpoint (highest validation QWK, macro-F1 tie-break) of the five
+runs that are written into the script: Exp 1 A0 (epoch 35), A1 (24), A2 (24), A3 (24) and Exp 2a A3 (epoch 8). Nothing is
+chosen or tuned here. Each step starts only after the previous one passed:
+
+1. Inputs, without reading any image: each run's records (finished, plateau schedule, settings fingerprint, the APTOS
+   split records and v1 model code unchanged since training, the `train_v2.py` version of the run, class weights, the
+   Exp 2a manifest), the selection and early-stopping rules replayed from the history, the checkpoint against the hash
+   in `last.pt`, its boundary weight and a strict load; the library versions must equal those of training. Then the IDRiD
+   cohort and preprocessing records and the 507 processed grading images against their recorded SHA-256.
+2. Validation reproduction: each model predicts the 527 validation images again with the validation code of training
+   (`train_v2.evaluate`); the logits must equal those saved for the selected epoch (`validation_epoch_XXXX.npz`) within
+   10⁻³. If not, the run stops before any test image is read.
+3. APTOS test: 524 images, once per model.
+4. IDRiD: the 507-image union once per model, scored as the primary cohort (502) and the sensitivity cohort (507).
+5. From the saved logits: QWK, accuracy, macro-F1, macro precision and recall, per-grade precision/recall/F1, the mean
+   recall of grades 1, 3 and 4, one-vs-rest AUC per grade, referable DR (grade ≥ 2: AUC, sensitivity, specificity),
+   confusion matrices, the IDRiD official training/testing partitions, and a paired bootstrap of Exp 2a A3 minus
+   Exp 1 A3 on each cohort (10,000 resamples over images, seed 42, percentile 95% interval).
+
+IDRiD uses the v1 external evaluation unchanged (`idrid_evaluate_v1.py`: the same processed 384 × 384 images, cohorts,
+five precaution exclusions, reading and normalisation), so the v1 and v2 IDRiD results are comparable. The dark side
+bands of the v1 IDRiD preprocessing are kept (decided 16 Dec 2026); any band correction would be a separate,
+labelled sensitivity analysis. The only change from the v1 loader: the preprocessing records name the laptop folder
+`C:\CP2\IDRiD\processed_384_v1`, so the folder is taken relative to the project root and every image is checked by its
+hash; the Pillow version is recorded instead of required (PNG decoding is lossless).
+
+Output: `environment/data_audit/evaluation_v2/run_*/` with `evaluation_config_v2.json` (runs, checkpoint hashes, code,
+versions, GPU, IDRiD record hashes), `validation_reproduction_v2.csv`, `predictions_v2.csv` (logits and probabilities of
+every image and model, validation included), `metrics_v2.csv`, `per_class_v2.csv`, `confusion_v2.csv`,
+`idrid_official_partition_metrics_v2.csv`, `bootstrap_v2.csv` and `evaluation_summary_v2.json`; the same folder is packed
+into `run_*_results.tar` next to it for download. A stopped run writes `evaluation_status_v2.json`.
+
 ## Boundary weight and later evaluation
 
 Every v2 checkpoint and summary stores `boundary_weight` (A1/A3 50, A0/A2 0), and resuming refuses a
 checkpoint made with another weight. The v1 scripts (`evaluate_v1.py`, `xai_test_v1.py`, `idrid_*_v1.py`,
 the demo) build A1/A3 superpixels with γ 2: never evaluate or explain a v2 A1/A3 checkpoint with them.
-The v2 test/IDRiD script (not written yet) reads the weight from the checkpoint.
+`evaluate_v2.py` (step 6) builds the superpixels with the v2 weight and refuses a checkpoint that stores another one.
 
 ## What each run writes (`environment/data_audit/training_v2/run_*`)
 
@@ -223,6 +260,14 @@ Portal https://ondemand-sacf.sunway.edu.my (Open OnDemand + Slurm, cluster Lumie
    `train_v2.py` changes the code fingerprint, so Exp 1 smokes no longer match; Exp 1 is finished and is not
    rerun.
 
+10. Step 6 (16 Dec 2026). Laptop (Git Bash): pack the IDRiD grading images and cohort records (about 67 MB, 507 PNG):
+   ```bash
+   mkdir -p /c/CP2_upload && cd /c/CP2 && tar -cf /c/CP2_upload/idrid_eval_v1.tar IDRiD/processed_384_v1/rgb/grading environment/data_audit/idrid_preprocessing_v1/aligned_384_v1/{idrid_preprocessing_summary_v1.json,preprocessing_state_v1.json,idrid_classification_primary_384_v1.csv,idrid_classification_sensitivity_384_v1.csv,idrid_preprocessing_config_v1.json,idrid_preprocessing_files_v1.json,idrid_preprocessing_review_v1.csv} environment/data_audit/idrid_final_cohort_v1/final_aptos_idrid_v1/{idrid_final_cohort_summary_v1.json,idrid_classification_primary_v1.csv,idrid_classification_sensitivity_v1.csv} && tar -tf /c/CP2_upload/idrid_eval_v1.tar | grep -c png
+   ```
+   (must print 507), upload `idrid_eval_v1.tar` to the home folder, then on the login node
+   `cd ~/CP2 && git pull` and `sbatch ~/CP2/v2/hpc/evaluate.sbatch ~/idrid_eval_v1.tar`. The log must show five
+   `VALIDATION REPRODUCTION ... PASS` lines and end with `EVALUATION COMPLETE`; download the `run_*_results.tar` it names.
+
 Watch jobs with `squeue -u $USER` or Jobs -> Active Jobs; cancel with `scancel <job id>`.
 Use the same GPU type for every classifier run so the comparisons stay fair. Download only small
 result files (JSON, npz): downloads cost credit and one download is limited to 1 GB.
@@ -292,3 +337,24 @@ Synthetic training images (11 Dec 2026): `train_v2.py`, `status_v2.py` and `hpc/
   and stopped on a missing or wrong manifest.
 These tests ran on a CPU with random stand-in backbone weights and tiny subsets: they check the code paths, not
 accuracy or speed. The smoke with the real manifest on SACF is the first GPU check.
+
+Evaluation (16 Dec 2026): `evaluate_v2.py` and `hpc/evaluate.sbatch` are new; no other file changed.
+- Test project on a CPU: five 2-epoch runs made by `train_v2.py` itself (A0–A3 and A3 with the 6-image test manifest),
+  the real APTOS split records, 6 stand-in test images, and the real 507 IDRiD images and records copied from the
+  laptop (all 517 hashes passed; cohort counts 502 [164, 23, 163, 91, 61] and 507 [167, 23, 165, 91, 61]).
+- The validation reproduction gave logits identical to the saved ones (difference 0 on the CPU). Recomputing every
+  test and IDRiD logit one image at a time with separately written preparation code (batches of 2 in the script)
+  differed by at most 6 × 10⁻⁷, with no changed prediction. All tables (690 values) and the bootstrap intervals of
+  QWK, accuracy, grade-1 recall and referable AUC equal an independent recomputation with scikit-learn; the AUC and
+  bootstrap formulas also matched scikit-learn on 3,000 random cases with ties. Two worker processes gave tables
+  identical to none.
+- The five real runs' records (downloaded from SACF) pass every step-1 check that needs no checkpoint, including the
+  replay of the selection and stopping rules.
+- 16 faulty inputs were refused with a message: a best checkpoint swapped for another epoch, a wrong recorded epoch,
+  `train_v2.py` version or manifest, an Exp 2a run listed without synthetic images, a missing run folder, saved
+  validation logits changed by 0.01 (stopped before any test image), an edited history or summary, other library
+  versions, another boundary weight, a changed, missing or unuploaded IDRiD image or record, an edited cohort label,
+  and a test image changed after its hash record.
+- `hpc/evaluate.sbatch` with a stand-in Python: runs without an archive; unpacks a real archive made with the laptop
+  command (507 PNG + 10 records, identical to the originals); keeps files that already exist; stops on a missing
+  archive, an archive with files outside the IDRiD folders, or a missing Python.
