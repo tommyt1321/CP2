@@ -23,12 +23,14 @@ On 16 Dec 2026 `evaluate_v2.py` was added: the v2 models on the APTOS test split
 | `hpc/gpu_check.sbatch` | SACF GPU job: node and GPU info, the v2 smoke for both schedulers, then `time_v2.py`. |
 | `hpc/smoke.sbatch` | SACF GPU job (gpu-4c-l4-1g, 30 min): one smoke for one scheduler, optionally with a synthetic manifest (Exp 2). |
 | `hpc/train.sbatch` | SACF GPU job (gpu-4c-l4-1g, 24 h): one formal training run; an optional third argument continues a run from its `last.pt` or, for Exp 2, names the synthetic manifest (`.csv`). |
-| `status_v2.py` | Lists the v2 runs: epochs saved, last validation loss and QWK, early-stopping counter, finished or not, and the command that continues an unfinished run. |
+| `status_v2.py` | Lists the v2 runs: epochs saved, last validation loss and QWK, early-stopping counter, finished or not, and the command that continues an unfinished run (for an Exp 3 run, with `hpc/oversample.sbatch`). |
 | `evaluate_v2.py` | Step 6: the five v2 models (Exp 1 A0–A3, Exp 2a A3) on the APTOS test split and the IDRiD cohorts, after a validation reproduction check; `--check-only` checks the inputs without reading images. |
 | `hpc/evaluate.sbatch` | SACF GPU job (gpu-4c-l4-1g, 3 h limit): unpacks the IDRiD archive if one is named, then runs `evaluate_v2.py`. |
 | `xai_v2.py` | Step 7: the v1 explanation pipeline (Attention Rollout, GAT relations, faithfulness, test XAI, IDRiD localisation, boundary quality) for the two A3 models; `--check-only` checks the inputs. |
 | `hpc/xai.sbatch` | SACF GPU job (24 h limit): stages 1–5 of `xai_v2.py` for one model; the same command continues a stopped run. |
 | `hpc/xai_boundary.sbatch` | SACF CPU job (cpu-8c-cmp, 2 h limit): unpacks the IDRiD segmentation archive if one is named, then runs stage 6 of `xai_v2.py`. |
+| `oversample_v2.py` | Step 8: Exp 3, the oversampling control for Exp 2a: A3 trained with one copy of every real training image of grades 1, 3 and 4 (550 rows) instead of the 550 synthetic images; imports `train_v2.py` unchanged. |
+| `hpc/oversample.sbatch` | SACF GPU job (gpu-4c-l4-1g or gpu-8c-l4-1g, 24 h limit): `smoke`, `train`, or `train <run>/last.pt` for Exp 3. |
 
 ## What changes from v1
 
@@ -216,6 +218,44 @@ free).
 Time (estimate from the v1 laptop runs, not measured on SACF): stage 4 took a median of 44 s per test image (about 7 h
 for 524 images); stages 1–3 and 5 together about 10 minutes; stage 6 about 5 minutes on 4 CPU threads.
 
+## Step 8 — Exp 3: oversampling control for Exp 2a (added 17 Dec 2026)
+
+Exp 2a added 550 synthetic images to the training split, one for every real training image of grades 1, 3 and 4
+(236 + 124 + 190). A model can gain from that because the images are new or only because grades 1, 3 and 4 appear more
+often in each epoch. Exp 3 separates the two: it adds the same 550 rows as a second copy of the real images (random
+oversampling of the minority grades), so Exp 2a and Exp 3 differ only in what the extra rows show. The rule fixed on
+4 Dec 2026 applies: if the synthetic images do not beat this control, the report claims only "more minority examples".
+
+| | Exp 1 A3 | Exp 2a A3 | Exp 3 A3 |
+|---|---|---|---|
+| Training rows per epoch | 2,453 real | 2,453 real + 550 synthetic | 2,453 real + 550 copies |
+| Rows per grade 0/1/2/3/4 | 1,257 / 236 / 646 / 124 / 190 | 1,257 / 472 / 646 / 248 / 380 | 1,257 / 472 / 646 / 248 / 380 |
+| Training-loss class weights | from the real rows | from real + synthetic rows | from real + copied rows (equal to Exp 2a) |
+| Validation-loss weights (early stopping, plateau) | real only | real only | real only |
+
+How the copies work (`oversample_v2.py`; `train_v2.py` is imported unchanged):
+- each copy has the ID `<id>_copy`, the label of its original and reads the original's PNG, checked against the
+  original's SHA-256 on every read. It goes through the training path of the synthetic rows (`TrainingImages`), so it
+  gets the same augmentation, boundary map and superpixels as any training image;
+- augmentation is seeded by seed, epoch and image ID, so a copy and its original get different random views in the
+  same epoch, as two draws of random oversampling would;
+- everything else is Exp 1 and Exp 2a: A3, boundary weight 50, plateau schedule, seed 42, up to 100 epochs, early
+  stopping on the validation loss (patience 15), checkpoint on the highest validation QWK (macro-F1 breaks ties);
+- the record of the copies (count, IDs and hashes, both weight vectors) and the hash of `oversample_v2.py` are part of
+  the settings fingerprint, so Exp 3 needs its own smoke, and an Exp 3 run is continued only with `oversample_v2.py`
+  (`train_v2.py` refuses it, and `oversample_v2.py` refuses a run without this record).
+
+The smoke runs every `train_v2.py` smoke check, the synthetic-row checks on six copies (labels and order, hash checks,
+augmentation active, worker output equal to the serial output bit for bit, class-weight arithmetic), and three checks
+on one copy per grade: it reads its original's image, its augmentation differs from its original's in epochs 0 and 1,
+and without augmentation it equals its original. Run folders are `environment/data_audit/training_v2/run_*`, as for
+every v2 run; `training_config_v2.json` and `training_summary_v2.json` carry `oversampled_training_images`.
+
+Evaluation: as for Exp 2a, first on validation (paired bootstrap against Exp 1 A3 and Exp 2a A3), then once on the
+APTOS test split and IDRiD. `evaluate_v2.py` (step 6) accepts only its five models; the Exp 3 evaluation is added
+after the run. Time and cost (projection from the Exp 1 timing, not measured): about 0.28 h per epoch on
+gpu-4c-l4-1g, as Exp 2a, so 30–45 epochs take about 8–13 h.
+
 ## Boundary weight and later evaluation
 
 Every v2 checkpoint and summary stores `boundary_weight` (A1/A3 50, A0/A2 0), and resuming refuses a
@@ -322,6 +362,17 @@ Portal https://ondemand-sacf.sunway.edu.my (Open OnDemand + Slurm, cluster Lumie
    two GPU jobs start after it (log `cp2-xai_<job>.out`). A GPU job that stops (time limit, node failure) continues with
    `sbatch --partition=gpu-4c-l4-1g,gpu-8c-l4-1g ~/CP2/v2/hpc/xai.sbatch <model>`. Download the three
    `~/CP2/environment/data_audit/xai_v2/*_results.tar` files.
+
+12. Step 8, Exp 3 (17 Dec 2026). Pull only when no job that checks code hashes is running, or after checking that the
+   pull changes none of the files those jobs hash (the `xai.sbatch` jobs hash every v1 file they import, `train_v2.py`,
+   `evaluate_v2.py` and `xai_v2.py`; the Exp 3 commit adds `oversample_v2.py` and `hpc/oversample.sbatch` and edits
+   `status_v2.py` and this README). On the login node (one line): smoke, then the training if the smoke job succeeds:
+   ```bash
+   cd ~/CP2 && git pull && S=$(sbatch --parsable --job-name=a3-exp3-smoke --time=00:40:00 --partition=gpu-4c-l4-1g,gpu-8c-l4-1g ~/CP2/v2/hpc/oversample.sbatch smoke) && sbatch --job-name=a3-exp3 --dependency=afterok:$S --partition=gpu-4c-l4-1g,gpu-8c-l4-1g ~/CP2/v2/hpc/oversample.sbatch train
+   ```
+   The smoke log (`a3-exp3-smoke_<job>.out`) must end with `EXP 3 SMOKE CHECK: PASS`; the training log
+   (`a3-exp3_<job>.out`) ends with `TRAINING COMPLETE | Exp 3 A3`. A run that a job ended before it finished continues
+   with the command `status_v2.py` prints (`oversample.sbatch train <run>/last.pt`).
 
 Watch jobs with `squeue -u $USER` or Jobs -> Active Jobs; cancel with `scancel <job id>`.
 Use the same GPU type for every classifier run so the comparisons stay fair. Download only small
@@ -441,3 +492,19 @@ Explanations (17 Dec 2026): `xai_v2.py`, `hpc/xai.sbatch` and `hpc/xai_boundary.
   `ast.dump` text) gives another value than under Python 3.12, where the accepted value was confirmed; SACF and the
   laptop run 3.12, so nothing was changed.
 These tests ran on a CPU with small subsets: they check the code paths and the agreement with v1, not speed.
+
+17 Dec 2026 (Exp 3, `oversample_v2.py`, CPU):
+- Full project records (2,453 training rows): 550 copies (236 / 124 / 190 in grades 1 / 3 / 4), each with the label,
+  PNG path and hash of its original; training class weights equal to the weights recorded in the Exp 2a run, float for
+  float; monitor weights equal to the real-only weights; the settings fingerprint differs from Exp 1.
+- Test project (4 real training images, 4 validation images and 18 distinct stand-in PNGs for the originals the smoke
+  reads; formal training restricted to the local images): smoke PASS with one worker process (worker check 96 items,
+  copied-row checks 40 items, the three copy-vs-original checks); a 2-epoch run; the same run stopped in epoch 2 and
+  continued from `last.pt` gave identical training losses, validation losses and validation logits in both epochs.
+- Refused with a message: Exp 3 training with only an Exp 1 smoke; continuing an Exp 3 run with `train_v2.py`;
+  continuing an Exp 1 run with `oversample_v2.py`; a copy given its original's augmentation; a wrong hash for an
+  original and for a copy; training and continuing after `oversample_v2.py` changed (no matching smoke); a smoke with
+  `--variant`.
+- `status_v2.py` prints the `oversample.sbatch` command for an unfinished Exp 3 run and the `train.sbatch` command for
+  other runs. `hpc/oversample.sbatch` with a stand-in Python: the intended command for smoke, training and continuing;
+  "nothing to do" for a finished run; stopped on a wrong argument, a missing argument or a missing Python.
