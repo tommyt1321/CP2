@@ -26,6 +26,9 @@ On 16 Dec 2026 `evaluate_v2.py` was added: the v2 models on the APTOS test split
 | `status_v2.py` | Lists the v2 runs: epochs saved, last validation loss and QWK, early-stopping counter, finished or not, and the command that continues an unfinished run. |
 | `evaluate_v2.py` | Step 6: the five v2 models (Exp 1 A0–A3, Exp 2a A3) on the APTOS test split and the IDRiD cohorts, after a validation reproduction check; `--check-only` checks the inputs without reading images. |
 | `hpc/evaluate.sbatch` | SACF GPU job (gpu-4c-l4-1g, 3 h limit): unpacks the IDRiD archive if one is named, then runs `evaluate_v2.py`. |
+| `xai_v2.py` | Step 7: the v1 explanation pipeline (Attention Rollout, GAT relations, faithfulness, test XAI, IDRiD localisation, boundary quality) for the two A3 models; `--check-only` checks the inputs. |
+| `hpc/xai.sbatch` | SACF GPU job (24 h limit): stages 1–5 of `xai_v2.py` for one model; the same command continues a stopped run. |
+| `hpc/xai_boundary.sbatch` | SACF CPU job (cpu-8c-cmp, 2 h limit): unpacks the IDRiD segmentation archive if one is named, then runs stage 6 of `xai_v2.py`. |
 
 ## What changes from v1
 
@@ -176,12 +179,50 @@ every image and model, validation included), `metrics_v2.csv`, `per_class_v2.csv
 `idrid_official_partition_metrics_v2.csv`, `bootstrap_v2.csv` and `evaluation_summary_v2.json`; the same folder is packed
 into `run_*_results.tar` next to it for download. A stopped run writes `evaluation_status_v2.json`.
 
+## Step 7 — explanations for the two A3 models (added 17 Dec 2026)
+
+`xai_v2.py` runs the explanation pipeline of the v1 A3 model on the two v2 A3 models, Exp 1 A3 (epoch 24) and Exp 2a A3
+(epoch 8), with the same images, settings and v1 functions (the v1 files are imported, never edited), so the v1 and v2
+explanations can be compared.
+
+| Stage | Images and measures | v1 functions |
+|---|---|---|
+| 1 Attention Rollout preview | 5 fixed training images (first ID of each grade) | `attention_rollout_v1` |
+| 2 GAT relation preview | the same 5 images and superpixel maps | `gat_relations_v1` |
+| 3 Faithfulness diagnostic | the same 5 images, 666 interventions each: ranked vs uniform and matched random regions and GAT pairs, budgets 1/5/10/20%, 20 random draws, mean and black fills | `faithfulness_v1` |
+| 4 Test XAI | all 524 APTOS test images, rollout + GAT relations + the 666 interventions of each | `xai_test_v1` |
+| 5 IDRiD localisation | the 81 IDRiD segmentation images: top 1/5/10/20% rollout regions against the lesion masks (Dice, IoU, component hit, pixel recall; 20 random-region controls) | `idrid_xai_v1` |
+| 6 Boundary quality (no model) | the 81 images: boundary recall of SLIC (weight 0) and boundary-aware SLIC (weight 50) against the lesion boundaries | `idrid_boundary_quality_v1` |
+
+What differs from v1, only because the models are the v2 ones:
+- the model is the validation-selected v2 checkpoint, checked as in step 6 (run records, selection rule, strict load);
+- the superpixels use the boundary weight stored in the checkpoint (50), where the v1 explanation scripts hard-code 2.
+  `explain_sample` in `xai_v2.py` is `attention_rollout_v1.explain_sample` with the weight as an argument; with weight
+  2 it gives the v1 output. Stage 6 compares weight 0 with 50 (v1 compared 0 with 2); weight 0 is the same
+  segmentation in v1 and v2;
+- the reference predictions come from the step-6 evaluation (`evaluation_v2/run_20261216_155246_9f5707`): each test
+  image's live logits must match within 5 × 10⁻⁴ and give the same grade, as v1 checked against its evaluation cache;
+- IDRiD records and images: the folder and Pillow rule of step 6;
+- outputs go to `environment/data_audit/xai_v2/` (file names inside come from the v1 functions); figure titles name
+  the model where the v1 function takes a name.
+
+Each target continues where it stopped (results are committed per image, in stages 3–4 per intervention) and refuses
+to mix results made with other code, data, model or settings. Output: `xai_v2/<model>/<stage>/` with the v1 files and
+`stage_config_v2.json`, `stage_state_v2.json`, `stage_summary_v2.json`; `xai_v2/boundary_quality_K256_w50/`; and one
+`xai_v2/<target>_results.tar` per target with the summaries, tables, figures and the 5-image previews. The per-image
+evidence of stages 4–6 stays on SACF (about 2 GB per model; stage 4 stops before it starts if less than 4.5 GB are
+free).
+
+Time (estimate from the v1 laptop runs, not measured on SACF): stage 4 took a median of 44 s per test image (about 7 h
+for 524 images); stages 1–3 and 5 together about 10 minutes; stage 6 about 5 minutes on 4 CPU threads.
+
 ## Boundary weight and later evaluation
 
 Every v2 checkpoint and summary stores `boundary_weight` (A1/A3 50, A0/A2 0), and resuming refuses a
 checkpoint made with another weight. The v1 scripts (`evaluate_v1.py`, `xai_test_v1.py`, `idrid_*_v1.py`,
 the demo) build A1/A3 superpixels with γ 2: never evaluate or explain a v2 A1/A3 checkpoint with them.
-`evaluate_v2.py` (step 6) builds the superpixels with the v2 weight and refuses a checkpoint that stores another one.
+`evaluate_v2.py` (step 6) and `xai_v2.py` (step 7) build the superpixels with the v2 weight and refuse a checkpoint
+that stores another one.
 
 ## What each run writes (`environment/data_audit/training_v2/run_*`)
 
@@ -267,6 +308,20 @@ Portal https://ondemand-sacf.sunway.edu.my (Open OnDemand + Slurm, cluster Lumie
    (must print 507), upload `idrid_eval_v1.tar` to the home folder, then on the login node
    `cd ~/CP2 && git pull` and `sbatch ~/CP2/v2/hpc/evaluate.sbatch ~/idrid_eval_v1.tar`. The log must show five
    `VALIDATION REPRODUCTION ... PASS` lines and end with `EVALUATION COMPLETE`; download the `run_*_results.tar` it names.
+
+11. Step 7 (17 Dec 2026). Laptop (Git Bash): pack the IDRiD segmentation images, masks and three records (about 20 MB):
+   ```bash
+   mkdir -p /c/CP2_upload && cd /c/CP2 && tar -czf /c/CP2_upload/idrid_seg_v1.tar.gz IDRiD/processed_384_v1/rgb/segmentation IDRiD/processed_384_v1/masks/segmentation "IDRiD/raw/A. Segmentation/2. All Segmentation Groundtruths" environment/data_audit/idrid_preprocessing_v1/aligned_384_v1/idrid_segmentation_384_v1.csv environment/data_audit/idrid_preprocessing_v1/aligned_384_v1/idrid_mask_manifest_384_v1.csv environment/data_audit/idrid_final_cohort_v1/final_aptos_idrid_v1/idrid_segmentation_primary_v1.csv && tar -tzf /c/CP2_upload/idrid_seg_v1.tar.gz | grep -c -E '[.](png|tif)$'
+   ```
+   (must print 807: 81 images, 363 processed masks, 363 original masks). Upload `idrid_seg_v1.tar.gz` to the home folder;
+   check that `df -h ~` shows at least 5 GB free; then on the login node (one line):
+   ```bash
+   cd ~/CP2 && git pull && J=$(sbatch --parsable ~/CP2/v2/hpc/xai_boundary.sbatch ~/idrid_seg_v1.tar.gz) && sbatch --dependency=afterany:$J --partition=gpu-4c-l4-1g,gpu-8c-l4-1g ~/CP2/v2/hpc/xai.sbatch Exp1_A3 && sbatch --dependency=afterany:$J --partition=gpu-4c-l4-1g,gpu-8c-l4-1g ~/CP2/v2/hpc/xai.sbatch Exp2a_A3
+   ```
+   The CPU job unpacks the archive and runs stage 6 (log `cp2-xai-boundary_<job>.out`, ends with `XAI COMPLETE`); the
+   two GPU jobs start after it (log `cp2-xai_<job>.out`). A GPU job that stops (time limit, node failure) continues with
+   `sbatch --partition=gpu-4c-l4-1g,gpu-8c-l4-1g ~/CP2/v2/hpc/xai.sbatch <model>`. Download the three
+   `~/CP2/environment/data_audit/xai_v2/*_results.tar` files.
 
 Watch jobs with `squeue -u $USER` or Jobs -> Active Jobs; cancel with `scancel <job id>`.
 Use the same GPU type for every classifier run so the comparisons stay fair. Download only small
@@ -358,3 +413,31 @@ Evaluation (16 Dec 2026): `evaluate_v2.py` and `hpc/evaluate.sbatch` are new; no
 - `hpc/evaluate.sbatch` with a stand-in Python: runs without an archive; unpacks a real archive made with the laptop
   command (507 PNG + 10 records, identical to the originals); keeps files that already exist; stops on a missing
   archive, an archive with files outside the IDRiD folders, or a missing Python.
+
+Explanations (17 Dec 2026): `xai_v2.py`, `hpc/xai.sbatch` and `hpc/xai_boundary.sbatch` are new; no other file changed.
+- Agreement with v1: the stage code of `xai_v2.py`, run on a CPU with the v1 A3 checkpoint (epoch 21) and boundary weight
+  2, against the saved v1 A3 results (laptop GPU). Stage 1: superpixels and rollout ranks identical for all 1,278
+  regions of the 5 preview images (rollout scores within 2 × 10⁻⁷). Stage 2: identical pairs and signs for all 3,429
+  GAT pairs (sensitivities within 4 × 10⁻⁶). Stage 3: 3,300 of 3,330 interventions had identical inputs and gave the
+  same predicted grade (logits within 5 × 10⁻⁵); the other 30 are matched random draws whose candidate order changed
+  because two GAT pairs with scores 10⁻⁸ apart swapped ranks (CPU vs GPU rounding). Stage 4 on two test images: the
+  same regions, pairs, signs and prediction, 641 and 640 of 666 interventions identical (the rest matched random draws,
+  same reason), logits within 4 × 10⁻⁵, live logits within 3 × 10⁻⁶ of the v1 evaluation. Stage 5 on 11 IDRiD images:
+  all 440 score rows and 3,440 random-control rows identical. Stage 6 on the same 11 images: all 660 score rows
+  identical (weights 0 and 2); with weight 50 the weight-0 rows were again identical to v1 (330/330).
+- Test project (the fixture runs of step 6, 6 stand-in test images, the real IDRiD records, 11 IDRiD images with
+  their masks, 2 random draws instead of 20 for speed): all stages of both models and stage 6 complete. A run stopped
+  with Ctrl+C in stage 3 and killed in stage 4 continued to tables identical to the uninterrupted run (23 tables);
+  running a finished target again only checks its files.
+- 13 faulty inputs were refused with a message: another boundary weight, other library versions, an unknown model,
+  edited reference predictions, a reference logit off by 0.01 with consistent hashes (stopped at that test image,
+  nothing saved), another evaluation summary, a changed v1 file, a missing or changed IDRiD record or mask, too little
+  free space, stage-1 evidence changed after the stage finished, changed code with results of the old code in the
+  folder (kept, not mixed), and a second process on the same folder.
+- `hpc/xai.sbatch` and `hpc/xai_boundary.sbatch` with a stand-in Python: the intended command for each model and for
+  stage 6; an archive made with the laptop command unpacked with existing files kept; stopped on a wrong or missing
+  model name, a missing archive or Python, and an archive with files outside the IDRiD segmentation folders.
+- In the test workspace (Python 3.13) the v1 mask-decoder check (`idrid_preprocess_v1.function_hash`, a hash of
+  `ast.dump` text) gives another value than under Python 3.12, where the accepted value was confirmed; SACF and the
+  laptop run 3.12, so nothing was changed.
+These tests ran on a CPU with small subsets: they check the code paths and the agreement with v1, not speed.
