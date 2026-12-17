@@ -10,3 +10,6 @@
 torch_geometric==2.8.0.post1
 numpy==2.5.2
 pillow==12.3.0
+# Step 7 (xai_v2.py) also needs matplotlib: the v1 explanation functions import it inside their plotting functions.
+# Added 17 Dec 2026, after the first two XAI jobs (9640, 9641) stopped at the first figure without it. Laptop version:
+matplotlib==3.11.2

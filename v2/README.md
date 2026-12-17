@@ -31,6 +31,8 @@ On 16 Dec 2026 `evaluate_v2.py` was added: the v2 models on the APTOS test split
 | `hpc/xai_boundary.sbatch` | SACF CPU job (cpu-8c-cmp, 2 h limit): unpacks the IDRiD segmentation archive if one is named, then runs stage 6 of `xai_v2.py`. |
 | `oversample_v2.py` | Step 8: Exp 3, the oversampling control for Exp 2a: A3 trained with one copy of every real training image of grades 1, 3 and 4 (550 rows) instead of the 550 synthetic images; imports `train_v2.py` unchanged. |
 | `hpc/oversample.sbatch` | SACF GPU job (gpu-4c-l4-1g or gpu-8c-l4-1g, 24 h limit): `smoke`, `train`, or `train <run>/last.pt` for Exp 3. |
+| `evaluate_exp3_v2.py` | Step 8b: Exp3_A3 on validation (reproduction), APTOS test and IDRiD; Exp1_A3 and Exp2a_A3 taken from the accepted step-6 evaluation (hash-checked, not run again); paired bootstraps and the 4 Dec 2026 rule. |
+| `hpc/evaluate_exp3.sbatch` | SACF GPU job (gpu-4c-l4-1g or gpu-8c-l4-1g, 1.5 h limit) for `evaluate_exp3_v2.py`. |
 
 ## What changes from v1
 
@@ -251,10 +253,30 @@ on one copy per grade: it reads its original's image, its augmentation differs f
 and without augmentation it equals its original. Run folders are `environment/data_audit/training_v2/run_*`, as for
 every v2 run; `training_config_v2.json` and `training_summary_v2.json` carry `oversampled_training_images`.
 
-Evaluation: as for Exp 2a, first on validation (paired bootstrap against Exp 1 A3 and Exp 2a A3), then once on the
-APTOS test split and IDRiD. `evaluate_v2.py` (step 6) accepts only its five models; the Exp 3 evaluation is added
-after the run. Time and cost (projection from the Exp 1 timing, not measured): about 0.28 h per epoch on
-gpu-4c-l4-1g, as Exp 2a, so 30–45 epochs take about 8–13 h.
+Time and cost (projection from the Exp 1 timing, not measured): about 0.28 h per epoch on gpu-4c-l4-1g, as Exp 2a,
+so 30–45 epochs take about 8–13 h.
+
+### Step 8b — Exp 3 evaluation (`evaluate_exp3_v2.py`, added 17 Dec 2026)
+
+`evaluate_v2.py` (step 6) accepts only its five models, and Exp1_A3 and Exp2a_A3 need not run again. The new script
+imports `evaluate_v2.py` unchanged and evaluates only Exp3_A3:
+1. Inputs: the Exp 3 run (finished, A3, plateau, settings equal to Exp 1 A3; the copied rows rebuilt from the project
+   records; training class counts and weights equal to Exp 2a's; real-only monitor weights; `train_v2.py` and
+   `oversample_v2.py` of the run equal to the recorded versions; selection rule replayed; strict load); the accepted
+   step-6 evaluation `run_20261216_155246_9f5707` (summary SHA-256 fixed in the script) with the same code
+   (`evaluate_v2.py` and every module it uses), library versions, GPU type, IDRiD images, bootstrap seed and count;
+   the files of the Exp1_A3 and Exp2a_A3 runs against the hashes recorded in that evaluation.
+2. The accepted evaluation's test/IDRiD measures and its Exp2a_A3 - Exp1_A3 bootstrap, recomputed from its saved
+   logits, must be equal before anything new is computed.
+3. Exp3_A3: validation reproduction (live logits vs the training npz, within 1e-3), APTOS test (524), IDRiD (507).
+4. Measures for the three models on validation, test, IDRiD primary and sensitivity; paired bootstraps (10,000
+   resamples, seed 42, the step-6 procedure) for Exp3_A3 - Exp1_A3, Exp2a_A3 - Exp3_A3 and Exp2a_A3 - Exp1_A3; the two
+   conditions of the 4 Dec 2026 rule on validation (`rule_check_exp3.csv`). Validation outputs of all three models are
+   the training npz of the selected epoch, as in the 12 Dec 2026 comparison.
+
+Output: `environment/data_audit/evaluation_v2/exp3_*/` (config, validation reproduction, metrics, per-class,
+confusion, IDRiD official-partition metrics, bootstrap, rule check, Exp3_A3 predictions, summary) and
+`exp3_*_results.tar` next to it. About 15–30 min on one L4 (estimate: step 6 took 58 min for five models).
 
 ## Boundary weight and later evaluation
 
@@ -353,8 +375,14 @@ Portal https://ondemand-sacf.sunway.edu.my (Open OnDemand + Slurm, cluster Lumie
    ```bash
    mkdir -p /c/CP2_upload && cd /c/CP2 && tar -czf /c/CP2_upload/idrid_seg_v1.tar.gz IDRiD/processed_384_v1/rgb/segmentation IDRiD/processed_384_v1/masks/segmentation "IDRiD/raw/A. Segmentation/2. All Segmentation Groundtruths" environment/data_audit/idrid_preprocessing_v1/aligned_384_v1/idrid_segmentation_384_v1.csv environment/data_audit/idrid_preprocessing_v1/aligned_384_v1/idrid_mask_manifest_384_v1.csv environment/data_audit/idrid_final_cohort_v1/final_aptos_idrid_v1/idrid_segmentation_primary_v1.csv && tar -tzf /c/CP2_upload/idrid_seg_v1.tar.gz | grep -c -E '[.](png|tif)$'
    ```
-   (must print 807: 81 images, 363 processed masks, 363 original masks). Upload `idrid_seg_v1.tar.gz` to the home folder;
-   check that `df -h ~` shows at least 5 GB free; then on the login node (one line):
+   (must print 807: 81 images, 363 processed masks, 363 original masks). Upload `idrid_seg_v1.tar.gz` to the home folder.
+   The figures need matplotlib in `~/envs/cp2` (not used by training; added to `requirements_v2.txt` on 17 Dec 2026).
+   Install it on the login node (environment setup is allowed there) without changing any installed package:
+   ```bash
+   ~/envs/cp2/bin/python -m pip list --format=freeze > ~/cp2_pip_before.txt && ~/envs/cp2/bin/python -m pip install --no-cache-dir "matplotlib==3.11.2" -c ~/cp2_pip_before.txt
+   ```
+   Each model writes about 2 GB in stage 4, so with both GPU jobs at once `df -h ~` should show at least 6 GB free
+   (each job checks only its own 4.5 GB when its stage 4 starts). Then on the login node (one line):
    ```bash
    cd ~/CP2 && git pull && J=$(sbatch --parsable ~/CP2/v2/hpc/xai_boundary.sbatch ~/idrid_seg_v1.tar.gz) && sbatch --dependency=afterany:$J --partition=gpu-4c-l4-1g,gpu-8c-l4-1g ~/CP2/v2/hpc/xai.sbatch Exp1_A3 && sbatch --dependency=afterany:$J --partition=gpu-4c-l4-1g,gpu-8c-l4-1g ~/CP2/v2/hpc/xai.sbatch Exp2a_A3
    ```
@@ -373,6 +401,13 @@ Portal https://ondemand-sacf.sunway.edu.my (Open OnDemand + Slurm, cluster Lumie
    The smoke log (`a3-exp3-smoke_<job>.out`) must end with `EXP 3 SMOKE CHECK: PASS`; the training log
    (`a3-exp3_<job>.out`) ends with `TRAINING COMPLETE | Exp 3 A3`. A run that a job ended before it finished continues
    with the command `status_v2.py` prints (`oversample.sbatch train <run>/last.pt`).
+   Evaluation (step 8b), once the training job has succeeded, or submitted at once to wait for it:
+   ```bash
+   sbatch --dependency=afterok:<training job> ~/CP2/v2/hpc/evaluate_exp3.sbatch
+   ```
+   The log (`cp2-eval-exp3_<job>.out`) ends with `EVALUATION COMPLETE | Exp 3`; download
+   `environment/data_audit/evaluation_v2/exp3_*_results.tar`. If the training job ends before the run finishes,
+   the dependency is never met: cancel that job, continue the training, then submit without `--dependency`.
 
 Watch jobs with `squeue -u $USER` or Jobs -> Active Jobs; cancel with `scancel <job id>`.
 Use the same GPU type for every classifier run so the comparisons stay fair. Download only small
@@ -508,3 +543,19 @@ These tests ran on a CPU with small subsets: they check the code paths and the a
 - `status_v2.py` prints the `oversample.sbatch` command for an unfinished Exp 3 run and the `train.sbatch` command for
   other runs. `hpc/oversample.sbatch` with a stand-in Python: the intended command for smoke, training and continuing;
   "nothing to do" for a finished run; stopped on a wrong argument, a missing argument or a missing Python.
+
+17 Dec 2026 (Exp 3 evaluation, `evaluate_exp3_v2.py`, CPU):
+- Real saved outputs (no model run): through the script's scoring functions, the accepted step-6 evaluation's test
+  and IDRiD measures of Exp1_A3 and Exp2a_A3 and its 30 Exp2a_A3 - Exp1_A3 bootstrap rows were reproduced exactly; the
+  validation measures from the real training npz equal the 12 Dec 2026 comparison (Exp1_A3 QWK 0.8929, Exp2a_A3
+  0.8844; Exp2a_A3 - Exp1_A3 mean recall of grades 1/3/4 -0.042 [-0.135, +0.052], QWK -0.0085 [-0.0394, +0.0217];
+  both rule conditions not met, as on 12 Dec).
+- Evaluation test project (fixture runs and fixture step-6 evaluation, 12 IDRiD images; an Exp 3 fixture run trained
+  through `oversample_v2.py`): check-only and full run complete; all 12 model x cohort measures recomputed with
+  scikit-learn; 120 bootstrap rows consistent with the metrics; rule table consistent; archive hashes match; worker
+  processes 0 vs 2 give identical predictions and bootstrap.
+- Refused with a message: training counts different from Exp 2a; wrong accepted-evaluation summary hash; another
+  `oversample_v2.py` in the run record; `--run` naming an Exp 1 run; two finished Exp 3 runs without `--run` (with
+  `--run`: PASS); only an unfinished Exp 3 run; copied-row record edited in the summary; `evaluate_v2.py` changed;
+  best checkpoint changed. `hpc/evaluate_exp3.sbatch` with a stand-in Python: the intended commands; stops on a
+  wrong argument, a missing Python or a missing project folder.
