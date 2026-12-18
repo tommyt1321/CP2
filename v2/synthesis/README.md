@@ -25,6 +25,7 @@ images are read only by the grade check, to confirm that it reproduces the class
 | `border_diag.py` | SACF (inside `hpc/border_diag.sbatch`). Corner statistics of the pools and the real training images; measures only. |
 | `review_sheets.py` | SACF (inside `hpc/review_sheets.sbatch`). Numbered contact sheets of the kept images of a filter run, for the visual review. |
 | `final_filter.py` | SACF (inside `hpc/final_filter.sbatch`). Grades and filters the generated pools and writes the Exp 2 manifests. |
+| `shortcut_check.py` | SACF (inside `hpc/shortcut_check.sbatch`). Shortcut check for Exp 2a: Exp1_A3, Exp2a_A3 and Exp3_A3 grade the grade-2 img2img images of job 9465 (rule in its docstring). |
 | `check_sheet.py` | SACF (inside `hpc/check_sheet.sbatch`). Contact sheets of a graded check, grouped by the predicted grade, with real images of the grade. |
 | `diagnose_sheet.py` | SACF (inside `diagnose.sbatch`). Two contact sheets (JPG) for a visual check. |
 | `requirements_sd.txt` | Package versions of `~/envs/sd`. |
@@ -36,6 +37,7 @@ images are read only by the grade check, to confirm that it reproduces the class
 | `hpc/border_diag.sbatch` | SACF CPU job (cpu-8c-cmp, 1 h): `border_diag.py` on the pools (after the filter of 11 Dec rejected most text-to-image images on the border check). |
 | `hpc/review_sheets.sbatch` | SACF CPU job (cpu-8c-cmp, 30 min): `review_sheets.py`. |
 | `hpc/final_filter.sbatch` | SACF GPU job (8c or 4c L4, 2 h): `final_filter.py` on the pools; writes the manifests. |
+| `hpc/shortcut_check.sbatch` | SACF GPU job (8c or 4c L4, 1 h, about 10 min): `shortcut_check.py` on the img2img check (default: job 9465). |
 | `hpc/check_sheet.sbatch` | SACF CPU job (15 min): the contact sheets of `check_sheet.py` for a graded check (default: job 9426). |
 | `hpc/retrain_prior.sh` | Login node (submits only): the four grade LoRAs with another prior-loss weight, then the grade check after all four. |
 | `hpc/grade_check.sbatch` | SACF GPU job: the grade check (generation, then grading). |
@@ -210,6 +212,19 @@ from img2img (steps 1b and 1c). The amounts include grades 1, 3 and 4 (2a double
 3. Look at `sheet_kept.jpg` and `sheet_rejected.jpg`, then the smoke and training with the manifest (v2 README,
    step 5).
 
+## Shortcut check for Exp 2a (added 18 Dec 2026)
+
+The img2img images of job 9465 often show a "cracked" optic disc in every grade, and Exp 2a added synthetic images
+to grades 1, 3 and 4 only. `sbatch ~/CP2/v2/synthesis/hpc/shortcut_check.sbatch` grades the 300 grade-2 images of
+that check (prepared like the Exp 2a synthetic training images: `final_filter.prepare` with the background mask)
+and their 100 real source images with Exp1_A3, Exp2a_A3 and Exp3_A3 (kept checkpoints pinned by SHA-256). Rule,
+fixed 18 Dec 2026 before any result: outcome = predicted grade 1, 3 or 4; primary = Exp2a_A3 minus Exp3_A3 on the
+300 images (same extra rows and class weights, only the synthetic content differs); 95% interval of a paired
+bootstrap over the 100 sources (10,000 resamples, seed 42); lower bound > 0 = shortcut supported, interval with 0 =
+no evidence, upper bound < 0 = opposite direction. Secondary: Exp2a_A3 minus Exp1_A3. Each strength, the source
+images and McNemar's test are context only. Outputs: `predictions.csv`, `shortcut_summary.json`,
+`shortcut_report.txt`, `sheet_shortcut.jpg`.
+
 ## Outputs (all under `environment/`, which git ignores)
 
 | Path | Content |
@@ -223,6 +238,7 @@ from img2img (steps 1b and 1c). The amounts include grades 1, 3 and 4 (2a double
 | `environment/synthesis_v2/img2img_check/check_<job>/` | the grade 1 img2img check: images, grading, `img2img_decision.json`, `img2img_sheet.jpg` |
 | `environment/synthesis_v2/final_pools/pool_g<g>_s<step>_[img2img_]<job>/` | the Exp 2 pools |
 | `environment/synthesis_v2/final/final_<job>/` | the Exp 2 images (384 px) and manifests |
+| `environment/synthesis_v2/shortcut_check/shortcut_<job>/` | the shortcut check for Exp 2a |
 | `~/models/` | the SD 1.5 files, `sd15_lora_base/` and the download record with SHA-256 |
 
 Storage on SACF: about 4.3 GB weights, 1–2 GB environment, 0.65 GB images (plus the tar until it is deleted
@@ -317,3 +333,16 @@ and about 0.2 GB of previews. The setup job prints the free space.
   removed the three listed images (reason "visual") and the manifest took the next kept images, as computed
   independently; `train_v2.load_synthetic` accepted it; an unknown or twice-listed id_code stops the run. The earlier
   filter tests gave the same results as before; the job script passes both options in either order.
+- Shortcut check (18 Dec 2026, CPU, test project with three finished fixture A3 runs standing in for Exp1, Exp2a and
+  Exp3, and a designed check folder: 2 seeds x 3 strengths of grade-2 images with a coloured ring outside the
+  circle, plus a grade-1 row). The run completed; the reproduction check gave the saved validation logits back
+  exactly; every probability equalled an independent recomputation (own resize and mask, which equals
+  `final_filter.prepare` pixel for pixel, then the model one image at a time; largest difference 5e-7, the rounding of
+  the CSV); shares, counts, bootstrap intervals, McNemar counts and p-values and readings equalled an independent
+  computation; 0 and 1 worker processes gave identical outputs. The measures on designed outcome arrays (planted
+  differences +0.20, 0 and -0.15) gave the expected readings, equal to a loop implementation, and the source-level
+  bootstrap was wider than an image-level one for correlated strengths. Refused with a message: a wrong pinned
+  checkpoint hash, a run with other extra training rows in a slot, a changed image file, a seed missing a strength,
+  a source that is not a grade-2 training image, two seeds with one source, an output folder that is not empty or
+  outside `environment/synthesis_v2`. The job script, run with a stand-in Python, passed its arguments and stopped on
+  a missing check folder, a missing environment, a failed check and two arguments.
