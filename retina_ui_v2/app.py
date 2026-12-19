@@ -20,6 +20,7 @@ os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 from _baseline import prototype_core_v1 as core
 from cache import Cache
 import evidence
+import fundus_gate
 import views
 
 
@@ -97,7 +98,7 @@ def build_ui(engine, cache_path, samples):
             return empty(title, detail, "error")
 
         def prepare(path,source,example_key=None):
-            yield [None,views.input_view(None),views.intro_panel("Checking image…","Reading the photograph and preparing the model input.","preparing"),
+            yield [None,views.input_view(None),views.intro_panel("Checking image…","Reading the photograph, preparing the model input and checking that it looks like a fundus photograph.","preparing"),
                    views.status("Checking image…"),*controls(None,busy=True)]
             try:
                 if not path:
@@ -110,6 +111,10 @@ def build_ui(engine, cache_path, samples):
                 a=core.prepare(p,engine.preprocess)
                 if example_key=="aptos" and hashlib.sha256(a.rgb.tobytes()).hexdigest() != "f7cd815810e0b19c4ab27ed08ef6648c6025aa481708dda88c6669c7e17b39f7":
                     raise core.InputError("The APTOS sample does not match the reviewed model input. Choose a file instead.")
+                verdict=engine.gate.check(engine,a.rgb)
+                if not verdict["accepted"]:
+                    print(f"Upload check: not graded (score {verdict['score']:.4f} > threshold {verdict['threshold']:.4f})",flush=True)
+                    raise core.InputError(fundus_gate.MESSAGE)
                 s=Selection(a,p.name,source)
                 detail="This is the original photograph. Select Analyse image to run frozen A3."
                 if a.warning: detail+=" The crop used a fallback; check the original."
@@ -200,13 +205,15 @@ def main():
             raise RuntimeError(f"Gradio {core.GRADIO_VERSION} is required (found: {version}). From the CP2 root, run python retina_ui_v2/setup_ui.py in the CP2 virtual environment.")
         print("Checking the frozen A3 checkpoint and project records…",flush=True)
         engine=evidence.attach(core.load_engine(root))
+        if not args.verify:
+            engine.gate=fundus_gate.Gate.load(root,core.CHECKPOINT_SHA)
         if args.check:
             cache=Cache(Path(tempfile.gettempdir())/"retina_insight_ui_v2")
             os.environ["GRADIO_TEMP_DIR"]=str(cache.path)
             ui=build_ui(engine,cache.path,sample_paths(root))
             for file in ("design.css","interface.js"):
                 if not (HERE/file).read_text(encoding="utf-8").strip(): raise ValueError(file+" is empty.")
-            info=dict(engine.startup,gradio=version,status="RETINA_UI_V2_INPUT_CHECK_PASS",samples_available={k:bool(v) for k,v in sample_paths(root).items()})
+            info=dict(engine.startup,**engine.gate.startup_record(),gradio=version,status="RETINA_UI_V2_INPUT_CHECK_PASS",samples_available={k:bool(v) for k,v in sample_paths(root).items()})
             save_check(root,"input_check",info)
             print("RETINA UI V2 INPUT CHECK: PASS | A3 epoch 21 | Images decoded: 0")
         elif args.verify:

@@ -33,3 +33,16 @@ This browser QA does not establish diagnostic accuracy, clinical usability, or W
 The optional outlines use the GAT label map from the same analysis. For IDRiD_61, the independently reconstructed canonical input and 256-region partition were used with the ten pairs and rounded scores transcribed from the submitted Windows result. This checked drawing geometry, not a new checkpoint prediction. Before the links were drawn, only pixels at transitions between labels changed in the display copy. The original RGB, labels, pair data and original signed images remained unchanged; solid link, node and shared-border colours were preserved at the same rendered pixels. A 255-region test grid was accepted with its actual count. An incompatible grid disabled the optional display and left the original output available.
 
 In the Gradio 6.31.0 browser test, one analysis with the untrained engineering backend was followed by toggling both signed panels, navigating away and back, changing the separate retinal-field setting and toggling back with the keyboard. Both ranked tables, the overview and the original signed image sources matched their initial values. There was no second analysis or browser POST from these display actions. The control fit at 1440, 390 and 320 CSS pixels. Clearing the workspace removed the switch and its maps.
+
+### Upload check for images that do not look like fundus photographs
+
+`fundus_gate.py`, `gate_build.py` and the change in `app.py` were tested on a CPU fixture with an untrained A3 stand-in and designed images (24 training, 20 validation, 8 test and 6 IDRiD-like fundus images; landscapes and document images as non-fundus inputs). The fixture scores are not project results. All 43 checks passed:
+
+- The feature path gives the same logits as the app's analysis path and a direct forward pass (maximum difference 0.0), and the same normalised CLS vector.
+- The 2nd-nearest distance and the threshold (smallest score keeping at least 95% of the validation images; the 501st of 527) equal independent recomputations; the score table and kept counts match them.
+- The bank holds training features only. A rebuild reuses saved parts and gives the same bank hash and threshold. A completed build is not replaced.
+- Refused with a message: reference logits off by more than 5e-4, a changed label, a missing reference image, a changed image hash, overlapping splits, a wrong set size; on loading, a missing build (with the build instruction), another checkpoint, a changed bank, a changed `fundus_gate.py`, a changed threshold, an incomplete build and another k.
+- Non-fundus folder: each file gets one outcome; GIF, text and EXIF-rotated files stop at the existing file checks; the bank and threshold do not change; the table holds no paths.
+- App: an image below the threshold is ready to analyse and the analysis still completes; an image above it shows "Image not accepted" with the explanation and no grade name; the startup record carries the threshold and bank hash; the frozen model is unchanged after all tests.
+
+Still to be done on the Windows GPU: the build itself (with the agreement check against the saved test and IDRiD logits), the scores of the two samples, the non-fundus folder, and a visual check of the rejection message in the browser.
