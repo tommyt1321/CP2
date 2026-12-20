@@ -92,9 +92,9 @@
     const previous=stage();
     if(!previous)return;
     const message=document.createElement("h2"), detail=document.createElement("p"), retry=document.createElement("button");
-    message.textContent="The request did not finish.";
-    detail.textContent="Reload the workspace and choose the image again.";
-    retry.type="button"; retry.className="ri-quiet";retry.dataset.reconnect="";retry.textContent="Reload workspace";
+    message.textContent="The connection to the app was interrupted.";
+    detail.textContent="Reload the page and choose the image again.";
+    retry.type="button"; retry.className="ri-quiet";retry.dataset.reconnect="";retry.textContent="Reload page";
     previous.className="ri-panel";previous.dataset.stage="interrupted";delete previous.dataset.receipt;
     previous.setAttribute("role","alert");previous.replaceChildren(message,detail,retry);
     // After a transport failure the browser cannot vouch for the server's selected input.
@@ -116,6 +116,18 @@
   function tabAction(t,focus=false) {
     local("tab","Opening result…",()=>{activate(t);if(focus)t.focus({preventScroll:true});},
           ()=>[q("#"+t.getAttribute("aria-controls"))]);
+  }
+  let zoomReturn=null;
+  function closeZoom() {
+    const dialog=q("#ri-zoom");if(!dialog?.open)return;
+    dialog.close();q(".ri-zoom-body",dialog)?.replaceChildren();
+    if(zoomReturn?.isConnected)zoomReturn.focus({preventScroll:true});zoomReturn=null;
+  }
+  function markLink(row,on) {
+    const box=row.closest("article"),g=box&&q('[data-mark="'+row.dataset.link+'"]',box);
+    if(!g)return;
+    for(const view of all('[data-mark="'+row.dataset.link+'"]',box))view.classList.toggle("ri-on",on);
+    row.classList.toggle("ri-row-on",on);
   }
   function closeAbout() {
     local("about-close","Returning to workspace…",()=>{
@@ -139,13 +151,28 @@
       const op=start("samples","Updating samples…");afterFeedback(()=>finish(op));return;
     }
     if(t.matches("[data-about]")){
-      local("about","Opening model notes…",()=>{
+      local("about","Opening About this model…",()=>{
         const dialog=q("#ri-about");if(!dialog||dialog.open)return;
         dialog.showModal();const heading=q("#ri-about-title",dialog);
         heading.tabIndex=-1;heading.focus({preventScroll:true});dialog.scrollTop=0;
       });return;
     }
     if(t.matches("[data-close-about]")){closeAbout();return;}
+    if(t.matches("[data-zoom]")){
+      const fig=t.closest("figure"),dialog=q("#ri-zoom");
+      const source=all("[data-zoomable]",fig).find(n=>n.getClientRects().length);
+      if(!dialog||!source||dialog.open)return;
+      local("zoom","Opening the larger view…",()=>{
+        const copy=source.cloneNode(true);copy.removeAttribute("hidden");
+        for(const n of all("[id]",copy))n.removeAttribute("id");
+        for(const n of all("[hidden]",copy))if(!n.matches("[data-slic-view]"))n.removeAttribute("hidden");
+        const strength=getComputedStyle(fig).getPropertyValue("--ri-strength");
+        const body=q(".ri-zoom-body",dialog);body.replaceChildren(copy);
+        if(strength)body.style.setProperty("--ri-strength",strength);else body.style.removeProperty("--ri-strength");
+        zoomReturn=t;dialog.showModal();q("[data-close-zoom]",dialog)?.focus({preventScroll:true});
+      },()=>[q("#ri-zoom")]);return;
+    }
+    if(t.matches("[data-close-zoom]")){closeZoom();return;}
     if(t.matches("[data-tab]")){tabAction(t);return;}
     if(t.matches("[data-slic]")){
       const panel=t.closest('[role="tabpanel"]');
@@ -163,12 +190,36 @@
       },()=>[q('[data-map="'+key+'"]',box)]);return;
     }
     if(t.matches("[data-reconnect]")){
-      const op=start("reload","Reloading workspace…");
+      const op=start("reload","Reloading the page…");
       afterFeedback(()=>{if(pending===op){try{location.reload();}catch(e){finish(op);throw e;}}});
       // This action ends at pagehide; the fresh document starts with an idle workspace.
     }
   },true);
+  document.addEventListener("click",e=>{
+    const row=e.target.closest?.("tr[data-link]");if(!row)return;
+    const pinned=row.dataset.pinned==="true";
+    for(const other of all("tr[data-link]",row.closest("article"))){delete other.dataset.pinned;markLink(other,false);}
+    if(!pinned){row.dataset.pinned="true";markLink(row,true);}
+  });
+  document.addEventListener("keydown",e=>{
+    const row=e.target.closest?.("tr[data-link]");
+    if(row&&(e.key==="Enter"||e.key===" ")){e.preventDefault();row.click();}
+  });
+  for(const [type,on] of [["mouseover",true],["focusin",true],["mouseout",false],["focusout",false]]){
+    document.addEventListener(type,e=>{
+      const row=e.target.closest?.("tr[data-link]");if(!row)return;
+      if(!on&&(row.contains(e.relatedTarget)||row.dataset.pinned==="true"))return;
+      markLink(row,on);
+    });
+  }
+  document.addEventListener("input",e=>{
+    const range=e.target;if(!range.matches?.("[data-strength]"))return;
+    const panel=range.closest('[role="tabpanel"]'),value=Number(range.value);
+    panel?.style.setProperty("--ri-strength",String(value/100));
+    const out=q("[data-strength-value]",range.parentElement);if(out)out.textContent=value+"%";
+  });
   document.addEventListener("cancel",e=>{
+    if(e.target?.id==="ri-zoom"){e.preventDefault();closeZoom();return;}
     if(e.target?.id==="ri-about"){e.preventDefault();closeAbout();}
     else if(e.target?.type==="file" && pending?.key==="picker")finish(pending);
   },true);
@@ -189,7 +240,7 @@
     start("prepare","Checking image…",true);
     const kind=!f.size?"empty":f.size>20*1024*1024?"size":!(/\.(jpe?g|png)$/i.test(f.name))?"type":"";
     const prev=q("#ri-content [data-stage=result]");
-    if(prev){prev.className="ri-panel";prev.dataset.stage="replacing";delete prev.dataset.receipt;prev.textContent="Checking the replacement image…";}
+    if(prev){prev.className="ri-panel";prev.dataset.stage="replacing";delete prev.dataset.receipt;prev.textContent="Checking the new image…";}
     if(kind){
       e.stopImmediatePropagation();e.preventDefault();input.value="";
       q("#ri-reject-"+kind)?.click();

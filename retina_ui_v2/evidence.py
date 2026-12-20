@@ -41,6 +41,7 @@ def run(engine, prepared):
         raise ValueError("Relationship target does not match the displayed prediction.")
     drawing = record.pop("_drawing", None)
     result["slic_views"] = None
+    result["link_points"] = None
     if drawing is not None:
         try:
             # Render after the original timing and state checks. Serialise Agg as in the baseline.
@@ -49,7 +50,21 @@ def run(engine, prepared):
         except Exception as exc:
             # An optional drawing must not invalidate or silently replace the original result.
             print("SLIC display unavailable:", type(exc).__name__, flush=True)
+        try:
+            result["link_points"] = link_points(drawing, engine.relations, record)
+        except Exception as exc:
+            print("Link highlight unavailable:", type(exc).__name__, flush=True)
     return result, record
+
+
+def link_points(drawing, module, record):
+    """End points (x, y on the 384 grid) of the ranked links, from the same anchors the renderer uses."""
+    anchors = module.region_anchors(drawing["labels"], drawing["geometry"])
+    out = {}
+    for key in ("positive", "negative"):
+        items = record.get("top_" + key) or []
+        out[key] = [anchors[[int(r) for r in item["regions"]]].tolist() for item in items[:5]]
+    return out
 
 
 def boundary_photo(rgb, labels, count):
@@ -88,18 +103,26 @@ def relation_boundary_views(rgb, drawing, module, original):
 
 
 def field_copy(rgb, overlay):
-    """The same v1 RGB footprint used by the accepted design. No input or ranking changes."""
+    """The same v1 RGB footprint used by the accepted design. No input or ranking changes.
+
+    Returns the masked overlay, the reason when it is unavailable, and the mask itself
+    (so the photograph under the map can be masked the same way)."""
+    view, reason, _ = field_views(rgb, overlay)
+    return view, reason
+
+
+def field_views(rgb, overlay):
     overlay = np.asarray(overlay)
     if np.asarray(rgb).shape != (384, 384, 3) or overlay.shape != (384, 384, 3) or overlay.dtype != np.uint8:
-        return None, "The overlay and model input do not share the required pixel grid."
+        return None, "The map and the photograph do not line up, so this view is not available.", None
     try:
         from experiments.aptos_fov_v1.fov_regions import fundus_fov
         mask, quality = fundus_fov(rgb)
         if mask.dtype != np.bool_ or mask.shape != overlay.shape[:2] or quality["flags"] or not mask.any() or mask.all():
-            return None, "The field boundary could not be estimated reliably for this image."
+            return None, "The edge of the retina could not be found reliably in this photograph.", None
     except Exception as error:
         print("Display footprint unavailable:", type(error).__name__, flush=True)
-        return None, "A reliable retinal field estimate is unavailable for this image."
+        return None, "The edge of the retina could not be found in this photograph.", None
     view = overlay.copy()
     view[~mask] = 0
-    return view, ""
+    return view, "", mask

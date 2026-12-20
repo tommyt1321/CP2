@@ -24,6 +24,27 @@ import fundus_gate
 import views
 
 
+# Plain-language versions of the input messages of the frozen adapter (_baseline is not edited).
+FRIENDLY = {
+    "Choose a PNG or JPEG fundus image.": "Only JPEG and PNG files can be used. Choose a fundus photograph in one of these formats.",
+    "The upload is empty or unavailable. Choose the image again.": "The file is empty or could not be read. Please choose it again.",
+    "The image exceeds the 20 MiB upload limit.": "The file is larger than 20 MB. Choose a smaller JPEG or PNG.",
+    "The file content is not a PNG or JPEG image.": "The file has a JPEG or PNG name but is not a JPEG or PNG image. Choose another file.",
+    "Use an image with at least 32 pixels per side and at most 25 megapixels.": "The image is too small or too large. Use a photograph at least 32 pixels wide and high and no larger than 25 megapixels.",
+    "Animated images are not supported.": "Animated images cannot be used. Choose a single photograph.",
+    "This image uses EXIF rotation. Export an upright copy with rotation applied to its pixels.": "This photo carries a rotation setting from the camera, which is common with phone photos. Save an upright copy (for example, rotate it and save it again) and upload that copy.",
+    "Export the image as an 8-bit RGB PNG or JPEG.": "This image uses an unusual colour format. Save it as an ordinary colour JPEG or PNG and try again.",
+    "Transparent images are not supported. Use the original opaque fundus image.": "Images with transparent areas cannot be used. Upload the original photograph without transparency.",
+    "The image cannot be decoded safely. Choose a valid PNG or JPEG.": "The file could not be opened as an image and may be damaged. Choose another JPEG or PNG.",
+}
+NOT_GRADED = ("This image looks too different from the retinal photographs the model was trained on, so no grade is shown. "
+              "Please choose a colour fundus photograph.")
+
+
+def friendly(message):
+    return FRIENDLY.get(message, message)
+
+
 @dataclass
 class Selection:
     prepared: core.Prepared
@@ -62,7 +83,7 @@ def build_ui(engine, cache_path, samples):
                             apt_b=gr.Button("APTOS sample", interactive=bool(samples["aptos"]))
                         missing=[name for key,name in (("idrid","IDRiD"),("aptos","APTOS")) if not samples[key]]
                         if missing:
-                            gr.HTML('<p class="ri-fine">Local original unavailable: '+', '.join(missing)+'. You can still upload an image.</p>',container=False)
+                            gr.HTML('<p class="ri-fine">The '+' and '.join(missing)+(' samples are' if len(missing)>1 else ' sample is')+' not on this computer. You can still upload a photograph.</p>',container=False)
                     analyse=gr.Button("Analyse image", variant="primary",interactive=False,elem_id="ri-analyse")
                     clear=gr.Button("Clear image and results",interactive=False,elem_id="ri-clear")
                     note=gr.HTML(views.status("Waiting for an image"),container=False,elem_id="ri-status")
@@ -83,7 +104,7 @@ def build_ui(engine, cache_path, samples):
                     gr.update(interactive=obj is not None and not busy),
                     gr.update(interactive=(obj is not None if can_clear is None else can_clear) and not busy)]
 
-        def empty(title="Start with one retinal image.", detail="Choose a photograph, then select Analyse image.", stage="empty"):
+        def empty(title="Start with a retinal photograph.", detail="Choose a photograph, then select Analyse image.", stage="empty"):
             label={"empty":"Waiting for an image","cleared":"Workspace cleared","error":"Image not accepted"}[stage]
             return [None,views.input_view(None),views.intro_panel(title,detail,stage),
                     views.status(label,detail if stage=="error" else "", "error" if stage=="error" else "normal"),
@@ -91,39 +112,39 @@ def build_ui(engine, cache_path, samples):
 
         def reject(code):
             title,detail={
-                "type":("Unsupported format","Choose an original JPEG or PNG fundus photograph."),
-                "size":("File too large","The file exceeds 20 MiB. Choose a smaller original JPEG or PNG."),
-                "empty":("Empty file","Choose a non-empty original JPEG or PNG."),
+                "type":("File type not supported","Only JPEG and PNG files can be used. Choose an original fundus photograph in one of these formats."),
+                "size":("File too large","The file is larger than 20 MB. Choose a smaller JPEG or PNG."),
+                "empty":("Empty file","The file is empty. Choose another JPEG or PNG."),
             }[code]
             return empty(title, detail, "error")
 
         def prepare(path,source,example_key=None):
-            yield [None,views.input_view(None),views.intro_panel("Checking image…","Reading the photograph, preparing the model input and checking that it looks like a fundus photograph.","preparing"),
+            yield [None,views.input_view(None),views.intro_panel("Checking image…","Opening the photograph and checking that it looks like a fundus photograph.","preparing"),
                    views.status("Checking image…"),*controls(None,busy=True)]
             try:
                 if not path:
-                    raise core.InputError("Choose an available image and try again.")
+                    raise core.InputError("No image was received. Please choose it again.")
                 p=Path(path).resolve()
                 if example_key is None and not p.is_relative_to(Path(cache_path).resolve()):
-                    raise core.InputError("Choose an image using the upload button.")
+                    raise core.InputError("Please choose the image with the Choose image button.")
                 if example_key=="idrid" and core.sha(p)!="17b12f5cafc224a29230eb1fd0df9d7e0c404df931982ce7db084119ff3094a3":
-                    raise core.InputError("The local IDRiD sample does not match the reviewed original. Choose a file instead.")
+                    raise core.InputError("The IDRiD sample on this computer is not the expected file. Upload a photograph instead.")
                 a=core.prepare(p,engine.preprocess)
                 if example_key=="aptos" and hashlib.sha256(a.rgb.tobytes()).hexdigest() != "f7cd815810e0b19c4ab27ed08ef6648c6025aa481708dda88c6669c7e17b39f7":
-                    raise core.InputError("The APTOS sample does not match the reviewed model input. Choose a file instead.")
+                    raise core.InputError("The APTOS sample on this computer is not the expected file. Upload a photograph instead.")
                 verdict=engine.gate.check(engine,a.rgb)
                 if not verdict["accepted"]:
                     print(f"Upload check: not graded (score {verdict['score']:.4f} > threshold {verdict['threshold']:.4f})",flush=True)
-                    raise core.InputError(fundus_gate.MESSAGE)
+                    raise core.InputError(NOT_GRADED)
                 s=Selection(a,p.name,source)
-                detail="This is the original photograph. Select Analyse image to run frozen A3."
-                if a.warning: detail+=" The crop used a fallback; check the original."
-                yield [s,views.input_view(s),views.intro_panel("Ready to analyse.",detail,"ready"),views.status("Image ready", "Crop fallback used." if a.warning else ""),*controls(s)]
+                detail="Your photograph is shown on the left. Select Analyse image to see the result."
+                if a.warning: detail+=" The app could not find the edge of the photograph, so it used the whole image. Check that this is a complete fundus photograph."
+                yield [s,views.input_view(s),views.intro_panel("Ready to analyse.",detail,"ready"),views.status("Image ready", "Check the photograph edges." if a.warning else ""),*controls(s)]
             except core.InputError as exc:
-                yield empty("Image not accepted",str(exc),"error")
+                yield empty("Image not accepted",friendly(str(exc)),"error")
             except Exception as exc:
                 print("Input preparation failed:",type(exc).__name__,flush=True)
-                yield empty("Image could not be prepared","Choose another original JPEG or PNG and try again.","error")
+                yield empty("The image could not be opened","Try another original JPEG or PNG photograph.","error")
 
         def upload_file(path):
             yield from prepare(path,"Uploaded photograph")
@@ -134,19 +155,19 @@ def build_ui(engine, cache_path, samples):
 
         def analyse_image(s):
             if s is None:
-                yield empty("Choose the image again","The session input is unavailable or expired.","error")
+                yield empty("Please choose the image again","The image is no longer available, possibly because the page was left open for a long time.","error")
                 return
-            yield [gr.skip(),gr.skip(),views.intro_panel("Analysing image…","Computing the grade, regional relevance and signed region relationships.","busy"),
+            yield [gr.skip(),gr.skip(),views.intro_panel("Analysing image…","Working out the grade and drawing the two maps. This takes a few seconds.","busy"),
                    views.status("Analysis in progress"),*controls(s,busy=True)]
             try:
                 r, rec=evidence.run(engine,s.prepared)
-                field,why=evidence.field_copy(s.prepared.rgb,r["overlay"])
-                html=views.results(s,r,rec,field,why)
+                field,why,mask=evidence.field_views(s.prepared.rgb,r["overlay"])
+                html=views.results(s,r,rec,field,why,mask)
                 yield [gr.skip(),gr.skip(),html,views.status("Analysis complete"),*controls(s)]
             except Exception as error:
                 print("Analysis failed:",type(error).__name__,flush=True)
-                yield [gr.skip(),gr.skip(),views.intro_panel("Analysis could not finish.","No prediction is displayed. Try Analyse image again or choose another photograph.","failed"),
-                       views.status("Analysis failed","You can retry or clear the workspace.","error"),*controls(s)]
+                yield [gr.skip(),gr.skip(),views.intro_panel("The analysis did not finish.","No grade is shown. Select Analyse image to try again, or choose another photograph.","failed"),
+                       views.status("Analysis failed","Try again or clear the image.","error"),*controls(s)]
 
         opts=dict(concurrency_id="ri-local-a3",concurrency_limit=1,trigger_mode="once",api_visibility="private",show_progress="hidden")
         upload.upload(upload_file,upload,outputs,**opts)
