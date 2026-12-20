@@ -1,7 +1,8 @@
 /.venv
 /environment
-/__pycache__
-# Keep image datasets locally
+__pycache__/
+# Keep the datasets locally (APTOS labels and images, IDRiD)
+/train.csv
 /train_images/
 /processed_images_384_v1/
 /IDRiD/

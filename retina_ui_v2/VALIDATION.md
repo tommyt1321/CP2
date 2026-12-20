@@ -59,3 +59,5 @@ Added after the heuristic review (X1, X2, X4) and the wording pass: the Grade ta
 
 Checked on the CPU fixture (54 checks, all passed; 5 new): no semicolon, colon or dash in the visible sentences and messages; the description of the predicted grade is shown; the map is stacked with a strength control; one highlight per linked row; each highlight end point lands on the drawn link dot of the same rank in the rendered relationship image. In headless Chrome: Map strength 30% gave opacity 0.3 in the page and in the larger view; Esc closed the larger view and returned focus to its button; hovering a row showed its highlight and leaving hid it; a click kept it and a second click cleared it; the highlight sat on the matching link. No clipped text at 1280 and 390 pixels.
 
+
+Spacing fix (20 Dec 2026): in Region relationships the View larger button sat directly on the link table. The table block now has 14 px of space above it. Checked on the CPU fixture (54 checks passed) and in screenshots at 1280 and 390 px wide.

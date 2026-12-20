@@ -198,3 +198,4 @@ html,body,gradio-app,.gradio-container { background:var(--ri-paper)!important; c
 #ri-zoom button { align-self:flex-end; min-height:40px; padding:8px 16px; border:1px solid var(--ri-border); border-radius:8px; background:#fff; color:var(--ri-ink); font-weight:600; cursor:pointer; }
 @media(forced-colors:active) { .ri-mark-line,.ri-mark-dot { forced-color-adjust:none; } }
 #ri-body .ri-pairs-box>.ri-pairs+p { margin-top:8px; }
+#ri-body .ri-pairs-box { margin-top:14px; }
