@@ -26,7 +26,7 @@ The two display controls previously differed by two CSS pixels in vertical posit
 
 The production Gradio callbacks and browser UI were exercised with an untrained engineering A3 and deliberately slowed preparation and inference. The centred ring appeared on activation, remained through intermediate preparation and analysis messages, and cleared when the new result, ready, error or cleared state was presented. Repeated invalid input received a new completion marker even when the error text was identical. Tests covered both sample buttons, native file chooser cancellation, valid and corrupt uploads, failed inference, duplicate attempts while busy, the sample selector, mouse and keyboard navigation, and opening and dismissing the dialog. Local display and navigation controls did not trigger additional inference. Reduced motion kept the activity indicator static. An injected upload failure and a queue submission failure both released the overlay and offered reload. The test harness and its outputs are not included.
 
-This browser QA does not establish diagnostic accuracy, clinical usability, or Windows/CUDA parity. The appearance update still needs a visual check in the user's Windows browser.
+This browser QA does not establish diagnostic accuracy, clinical usability, or Windows/CUDA parity. The final version was checked in the browser on the Windows laptop on 23 December 2026.
 
 ### SLIC boundaries in the relationship panels
 
